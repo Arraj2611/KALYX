@@ -555,7 +555,7 @@ fixtures in CI; a nightly real-model smoke test.
 | D14 | Options style | buy-only (long calls and puts, loss limited to the premium) until a long track record exists |
 | D15 | Which indices | NIFTY only first; BANKNIFTY, FINNIFTY, SENSEX later |
 | E1 to E6 | Harness and evals decisions: eval data location, hosted tracing, eval budget and model cutoff policy, labeling time, holdout custody, replay-versus-gate rule | see Section 13 of the harness spec; defaults are local-only and forward-data-only |
-| D12 | May full article text be stored for private replay | filings from the exchange yes; publisher articles derived-only until terms are reviewed |
+| D12 | May full article text be stored for private replay | **Decided 2026-11-05 by the owner: store full text** (filings and publisher articles) for private replay and labeling; conditions in section 13.2 of the harness spec; per-source terms review stays open before any shared or commercial use |
 | D13 | Budget for real-time quotes and a cost model | use the broker's live data API; decide after the Phase 3 shadow results |
 
 ## 11. Traceability: what you asked for, and where it is covered

@@ -451,13 +451,27 @@ A fresh reviewer read this document cold and asked what it would still have to g
 | 7 | How are trials counted | Every scored run is registered automatically by the runner, so the count cannot be gamed by omission. Correlated variants are handled by estimating an effective number of trials from the correlation of their results (method left to the builder). |
 | 8 | Where does the harness run, and what may it import | On the owner's laptop for now: "nightly" is a scheduled task there, 14-day windows use whatever uptime exists and the report states the gaps. Staging and always-on items wait for D1. The harness core uses the standard library, SQLAlchemy and numpy only, with no pydantic features beyond what the app's pinned version supports; DuckDB and pyarrow are optional extras for the analysis environment. |
 
-### 13.2 The one question for the owner
+### 13.2 D12, article text: decided by the owner on 2026-11-05
 
-**D12, article text.** Story replay, labeling, the Phase 2 runtime test and every `plumbing_only` desk replay
-need story text as model input, and you need the text to read and label stories. The collector currently
-stores only derived data, so each day it runs without storing text is lost replay material. Fleet spec D12's
-proposal is: exchange filings may be stored; publisher articles stay derived-only until their terms are
-reviewed. Does that stay as the rule, or may the harness also store full publisher text for private replay?
+**Decision (owner): store full text**, for exchange filings and publisher articles, for private replay and
+labeling. Story replay, labeling, the Phase 2 runtime test and every `plumbing_only` desk replay need the
+text as model input. The collector had been storing only derived data, so text collection starts as the
+first small task of H0.
+
+Conditions I attach, **as my calls** (the owner may change them):
+
+1. **Private store.** Text lives in its own table or files, separate from the ledger, readable by the
+   harness and the owner only. It is never redistributed, never shown through a public endpoint, and never
+   sent to a hosted service (E2).
+2. **Provenance on every item:** source, URL, fetch time, publish time, content hash, and a field for the
+   source's terms status (`unreviewed`, `allowed`, `restricted`).
+3. **Terms review stays open.** Storing for private research is the decision; any commercial, shared or
+   published use needs a per-source terms review first. Sources marked `restricted` are excluded from
+   replays that leave the machine.
+4. **Retention and size.** A retention rule is set when volume is known (open item in Section 14); text is
+   stored compressed.
+5. **Respect the sources.** The fetcher keeps its existing rate limits and honours robots rules and paywalls;
+   it does not bypass either.
 
 ## 14. Not decided here
 
