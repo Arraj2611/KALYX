@@ -43,6 +43,18 @@ option_prices:
     - "Holding a long 23200 put from the 3 Jun close would have returned +382% at the 4 Jun close; the same-size long call lost about 82%. Nobody could have known the direction on the evening of 3 Jun, so this is the size of the prize, not an achievable return."
     - "A realistic entry is after the news: at 09:43 IST the index was 22,609.65, so the 23200 put was worth at least its intrinsic 590. Against the 1,415 close that is at most about +140% and plausibly +80% to +140% depending on the time value paid. This entry range is my estimate, not a quoted price."
     - "The put's own low (249.95) is below the open: the opening print was cheap for a few minutes. Intraday option ticks are needed to price a real entry (D13)."
+pre_event_positioning:
+  source: "NSE archives: fao_participant_oi_<date>.csv and ind_close_all_<date>.csv for 2024-05-21 to 2024-06-04 (public, end of day)."
+  facts:
+    - "Nifty closed +3.25% on 3 Jun (23,263.90), the day exit polls landed; India VIX fell 14.9% to 20.94 that day (it was 24.60 on 31 May)."
+    - "FII share of index-futures longs (long / long+short): 0.50 on 29 May, 0.13 on 30 May, 0.14 on 31 May, 0.28 on 3 Jun, 0.13 on 4 Jun. Net about -298k to -318k contracts on 30-31 May. Retail ('Client') long share rose from 0.56 to 0.69-0.71."
+    - "FII net index call and put positions flipped from net long to net short between 29 May and 3 Jun (short volatility going into the event)."
+    - "3 Jun close to 4 Jun close, weekly puts: 22000 PE 43.2 -> 406.2 (9.4x, high 984.9); 21500 PE 21.2 -> 183.8 (8.7x, high 593.2). Break-even odds for a bought lottery put at about 9x are roughly 1 in 10."
+  cautions:
+    - "30 May 2024 was the May monthly expiry, so the 30 May jump in FII positioning is partly mechanical. FIIs were also net short futures a week earlier (long share about 0.31-0.32) while the index rose."
+    - "FII index-futures shorts can be hedges for their cash holdings, so direction is not certain from these files alone."
+    - "One event, read in hindsight. Needs an event study over many scheduled events before any of this is a rule."
+  not_checked: "FII/DII cash flows, intraday volume, bulk and block deals, 5-6 Jun prices."
 verify_before_use_as_a_gate:
   - "Exact timestamps when each headline appeared on each feed (Google News RSS timestamps are publisher-side)."
   - "Official NSE closing and intraday low (press figures differ by source: 8.5% intraday, 5.93% close)."
