@@ -110,3 +110,5 @@ Full 24/7 unattended operation.
 ---
 
 > **Update 2026-11-04.** Sub-projects 5 and 6 are now absorbed by the phases in `docs/superpowers/specs/2026-11-02-kalyx-fleet-roadmap-design.md` (orchestrator and autonomy ladder: Phases 4, 8, 9; dashboard: the "control room" workstream). Phase 0 work is in `docs/superpowers/plans/2026-11-04-phase-0-core-safety-and-options-foundation.md`.
+
+> **Update 2026-11-05 (harness).** A harness and evals track (H0 to H5) now runs beside the fleet phases: see `docs/superpowers/specs/2026-11-05-kalyx-harness-and-evals-design.md`. The "control room" dashboard from sub-project 6 includes its owner trust view.

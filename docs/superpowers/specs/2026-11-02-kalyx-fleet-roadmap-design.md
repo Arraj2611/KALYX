@@ -482,6 +482,19 @@ effective April 2026; broker blogs only, confirm with your broker), full audit t
 - **Paper duration.** Phase 4's 4 weeks only unlocks later phases. Phase 9 needs at least 8 weeks of paper
   record with the complete configuration; Phase 4's weeks count only if the system did not change materially.
 
+### 7.12 Harness and evals track (added 2026-11-05)
+
+The replay harness (5.6) and the evidence standard (7.11) are expanded into a full track in
+`2026-11-05-kalyx-harness-and-evals-design.md`. In short: a plain-Python spine (event store with
+point-in-time stamps, injectable clock, recorded model outputs, replay runner and scorer) that every level
+uses; eight evaluation levels from data feeds to owner trust; a leakage policy under which **edge claims for
+any LLM-driven part come from forward data only**; trial counting and deflated statistics; a safety drill
+catalogue with mutation checks; and gates as code. It adds steps H0 to H5 that run beside Phases 0 to 9
+without changing their order: H0 with Phase 0 and 1 (spine, drills), H1 with Phases 1 and 2 (statistics and
+the first event study), H2 with Phase 2 (LLM eval kit, the runtime A/B scored there), H3 with Phases 3 and 4
+(desk and council replay), H4 with Phases 4 and 5 (paper evidence), H5 with Phases 8 and 9 (chaos, red team,
+owner view). The Phase 2 A/B in 5.7 is scored by this harness, not by either runtime's own tooling.
+
 ## 8. Cross-cutting
 
 **Hosting.** A laptop that sleeps cannot run a 24/7 fleet. Needs: always-on host with a static IP, Postgres
@@ -541,6 +554,7 @@ fixtures in CI; a nightly real-model smoke test.
 | D11 | **Instruments for the first version** | **Decided 2026-11-02: NIFTY 50 cash equities plus index options, no futures.** Holding period default: intraday to a few days (confirm) |
 | D14 | Options style | buy-only (long calls and puts, loss limited to the premium) until a long track record exists |
 | D15 | Which indices | NIFTY only first; BANKNIFTY, FINNIFTY, SENSEX later |
+| E1 to E6 | Harness and evals decisions: eval data location, hosted tracing, eval budget and model cutoff policy, labeling time, holdout custody, replay-versus-gate rule | see Section 13 of the harness spec; defaults are local-only and forward-data-only |
 | D12 | May full article text be stored for private replay | filings from the exchange yes; publisher articles derived-only until terms are reviewed |
 | D13 | Budget for real-time quotes and a cost model | use the broker's live data API; decide after the Phase 3 shadow results |
 
