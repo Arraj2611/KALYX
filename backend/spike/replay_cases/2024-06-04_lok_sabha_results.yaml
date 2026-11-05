@@ -1,0 +1,41 @@
+# Replay case for the Phase 1 evidence set and the Phase 3 shadow test (answers decision D8).
+# Chosen 2026-11-05 by research, not by the owner's memory. Figures are from press reports; the
+# "verify" list says what still needs an exchange-grade check before this case is used as a gate.
+id: lok_sabha_results_2024-06-04
+kind: scheduled_event_with_surprise   # the date was known; the outcome was not
+instrument_relevance: index (NIFTY level), so index options, not single stocks
+what_happened:
+  - when: "2024-06-01 evening IST"
+    fact: "Exit polls after the last voting day projected a large NDA win."
+  - when: "2024-06-03 (Monday)"
+    fact: "Indian equities rallied on the exit polls. Prior close of Nifty before the results day was 23,263.90 (derived: 21,884.50 + 1,379.40)."
+  - when: "2024-06-04 morning IST (exact first-headline time not verified)"
+    fact: "Counting trends showed the BJP-led alliance well short of exit-poll and '400 paar' expectations."
+  - when: "2024-06-04 09:43 IST"
+    fact: "Nifty 22,609.65, down 654 points (2.81%); Sensex down 2,007 points (2.62%); all 30 Sensex stocks lower; BSE PSU index down nearly 5%; Adani group shares down up to about 12%."
+  - when: "2024-06-04 intraday low"
+    fact: "Nifty about 21,281, a fall of about 1,982 points from the prior close (about 8.5%), the worst intraday fall since March 2020."
+  - when: "2024-06-04 close"
+    fact: "Nifty 21,884.50, down 1,379.40 points (5.93%), the worst session in four years."
+  - when: "following weeks and months"
+    fact: "Strong rebound; the index later made new record highs."
+why_it_matters_for_kalyx:
+  - "Index-level, large, and the direction was readable from public feeds before and just after the open."
+  - "A long put (buy-only options, D14) would have gained; a long cash position would have lost 5.9% in a day."
+  - "The market had priced one outcome (exit polls); the news that mattered was the gap between counting trends and that outcome."
+  - "A stock-by-stock news watcher sees none of it: the headlines say 'Lok Sabha' and 'exit poll', not 'Nifty'."
+what_the_system_needs_to_catch_it:
+  collector: "MKT_ELECTION entry in market_queries.yaml (added with this case) so election headlines are recorded and labeled with the NIFTY return."
+  later_phases:
+    - "Phase 6 Calendar desk: known dates (results day) put the fleet on alert before the event."
+    - "A live counting-trends source (the Election Commission results site) as a structured sensor; headlines lag it."
+    - "Position manager reflex: cut or flip index risk when a scheduled event's outcome diverges from what was priced."
+verify_before_use_as_a_gate:
+  - "Exact timestamps when each headline appeared on each feed (Google News RSS timestamps are publisher-side)."
+  - "Official NSE closing and intraday low (press figures differ by source: 8.5% intraday, 5.93% close)."
+  - "India VIX before and after (reports say only 'well above 20')."
+sources:
+  - https://www.dawn.com/news/1837708/indian-shares-see-worst-session-in-4-years-on-narrower-lead-for-modis-alliance
+  - https://businesstoday.in/markets/market-commentary/story/election-results-2024-sensex-nifty-tank-as-india-catches-up-with-bjp-led-nda-psu-adani-stocks-fall-432045-2024-06-04
+  - https://www.deccanherald.com/elections/india/explained-why-the-opposition-is-alleging-there-has-been-a-stock-market-scam-amid-ls-poll-results-3058948
+  - https://www.freepressjournal.in/amp/business/market-mayhem-indices-end-in-red-sensex-plunges-390585-points-and-nifty-down-by-137940-points-amid-lok-sabha-elections-2024-result

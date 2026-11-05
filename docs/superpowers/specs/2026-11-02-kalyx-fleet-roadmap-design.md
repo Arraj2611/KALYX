@@ -535,7 +535,7 @@ fixtures in CI; a nightly real-model smoke test.
 | D5 | Forex: exchange-traded currency derivatives only, or skip | skip until Phase 9 |
 | D6 | First live trades need your Telegram approval | yes |
 | D7 | Owner preferences format (watchlist, sectors, themes, risk appetite, quiet hours) | simple YAML first |
-| D8 | One real news event you wish KALYX had caught (asked three times) | needed before Phase 3 design |
+| D8 | One real news event you wish KALYX had caught (asked three times) | **Answered 2026-11-05 by research, owner to confirm:** Lok Sabha results day, 2024-06-04 (Nifty about -5.9% close, about -8.5% intraday). Case file: `backend/spike/replay_cases/2024-06-04_lok_sabha_results.yaml`. Collector gap found and closed with an `MKT_ELECTION` entry. |
 | D9 | Paid feeds (for example Benzinga, Finnhub) and terms review | free official feeds first |
 | D10 | May the Strategist change live parameters by itself | no; it proposes, you approve |
 | D11 | **Instruments for the first version** | **Decided 2026-11-02: NIFTY 50 cash equities plus index options, no futures.** Holding period default: intraday to a few days (confirm) |

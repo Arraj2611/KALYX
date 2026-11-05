@@ -35,6 +35,16 @@ def test_market_aliases_never_collide_with_company_aliases():
     assert len(market) == len(set(market))
 
 
+def test_election_headlines_are_routed_to_the_election_entry():
+    """The 2024-06-04 results-day crash: its headlines say 'Lok Sabha' and 'exit poll', never 'Nifty'."""
+    from laya_shadow.symbols import SymbolMatcher
+
+    matcher = SymbolMatcher(load_market_queries())
+    assert matcher.in_title("Lok Sabha results: BJP-led NDA trails exit poll projections") == ["MKT_ELECTION"]
+    assert matcher.in_title("Exit polls point to a big NDA win") == ["MKT_ELECTION"]
+    assert set(matcher.in_title("Sensex, Nifty crash 6% as vote counting turns")) == {"MKT_NIFTY", "MKT_ELECTION"}
+
+
 def test_index_entry_is_labeled_with_the_raw_index_return():
     history, _, _ = _history(30)
     quarter = _quarter_hour_day(utc(2026, 9, 1, 3, 45), [100.0 + k for k in range(25)])
