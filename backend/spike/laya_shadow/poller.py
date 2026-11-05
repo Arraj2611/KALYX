@@ -20,6 +20,7 @@ import yaml
 
 from laya_shadow.facts import extract_facts
 from laya_shadow.headlines import normalize_headline
+from laya_shadow.heartbeat import DEFAULT_PATH as HEARTBEAT_PATH, record_heartbeat
 from laya_shadow.reader import MAX_FEED_BYTES, ArticleReader, ReadResult, fetch_bytes
 from laya_shadow.recorder import ShadowRecorder
 from laya_shadow.symbols import SymbolMatcher
@@ -330,6 +331,7 @@ def main() -> None:
         try:
             # Feeds first: a row with full text must win over Google's headline-only duplicate.
             read = poll_feeds(feeds, matcher, scorer, baseline, recorder, ArticleReader())
+            record_heartbeat(HEARTBEAT_PATH, read)  # also when the pass had errors: it proves the loop is alive
             print(json.dumps({"feeds": read, "google": poll_once(symbols, sources, scorer, baseline, recorder)}), flush=True)
         except Exception:
             logger.exception("poll pass failed; continuing")
