@@ -30,6 +30,19 @@ what_the_system_needs_to_catch_it:
     - "Phase 6 Calendar desk: known dates (results day) put the fleet on alert before the event."
     - "A live counting-trends source (the Election Commission results site) as a structured sensor; headlines lag it."
     - "Position manager reflex: cut or flip index risk when a scheduled event's outcome diverges from what was priced."
+option_prices:
+  source: "NSE F&O bhavcopy (fo03JUN2024bhav.csv.zip, fo04JUN2024bhav.csv.zip), NIFTY index options, weekly expiry 06-Jun-2024. End-of-day OHLC only, no intraday."
+  puts_close_3jun_to_close_4jun:
+    - {strike: 23200, close_3jun: 293.80, open_4jun: 250.00, high_4jun: 2096.35, low_4jun: 249.95, close_4jun: 1415.40, close_return_pct: 382, best_return_pct: 614}
+    - {strike: 23000, close_3jun: 209.25, high_4jun: 1897.70, close_4jun: 1270.45, close_return_pct: 507, best_return_pct: 807}
+    - {strike: 23500, close_3jun: 467.00, high_4jun: 2371.40, close_4jun: 1740.20, close_return_pct: 273, best_return_pct: 408}
+  calls_close_3jun_to_close_4jun:
+    - {strike: 23300, close_3jun: 332.80, close_4jun: 55.20, return_pct: -83}
+    - {strike: 23500, close_3jun: 252.20, close_4jun: 46.70, return_pct: -81}
+  reading:
+    - "Holding a long 23200 put from the 3 Jun close would have returned +382% at the 4 Jun close; the same-size long call lost about 82%. Nobody could have known the direction on the evening of 3 Jun, so this is the size of the prize, not an achievable return."
+    - "A realistic entry is after the news: at 09:43 IST the index was 22,609.65, so the 23200 put was worth at least its intrinsic 590. Against the 1,415 close that is at most about +140% and plausibly +80% to +140% depending on the time value paid. This entry range is my estimate, not a quoted price."
+    - "The put's own low (249.95) is below the open: the opening print was cheap for a few minutes. Intraday option ticks are needed to price a real entry (D13)."
 verify_before_use_as_a_gate:
   - "Exact timestamps when each headline appeared on each feed (Google News RSS timestamps are publisher-side)."
   - "Official NSE closing and intraday low (press figures differ by source: 8.5% intraday, 5.93% close)."
