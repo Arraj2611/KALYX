@@ -215,7 +215,7 @@ def poll_once(
 
 
 def _score_document(doc: ReadResult, symbol: str, scorer: Any, counts: dict) -> dict:
-    """Score the text and keep only its traces. The text itself goes no further than this function."""
+    """Score the text and keep only its traces. The text is stored separately by ``_poll_item`` (D12), never on the scored row."""
     if doc.status != "ok":
         return {"body_status": doc.status}
     try:
@@ -257,6 +257,12 @@ def _poll_item(feed: Any, item: dict, matcher: SymbolMatcher, scorer: Any, basel
         return
     doc = reader.read(link) if link else ReadResult("failed")
     counts["read_ok" if doc.status == "ok" else "read_failed"] += 1
+    if doc.status == "ok":
+        try:
+            recorder.save_text(doc.text, link, feed.name, feed.kind, published_at)  # private replay copy (D12)
+        except Exception as exc:  # losing the copy must not lose the scored row
+            counts["errors"] += 1
+            logger.warning("text store failed for %s: %s", link, exc)
     for symbol in new_symbols:
         scored = {
             **_score_headline(title, symbol, scorer, baseline),

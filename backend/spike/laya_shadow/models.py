@@ -10,6 +10,7 @@ from sqlalchemy import (
     DateTime,
     Float,
     Integer,
+    LargeBinary,
     String,
     Text,
     UniqueConstraint,
@@ -34,7 +35,8 @@ class ShadowInference(Base):
     """One Laya + FinBERT observation of one headline for one symbol.
 
     SQLite does not keep time zones: datetimes read back are naive UTC.
-    The document itself is never stored: only its hash, Laya's answers on it, and short numeric facts.
+    The document text is not kept on this row: only its hash, Laya's answers on it, and short numeric
+    facts. The text itself lives in ``story_text``, keyed by ``body_hash``.
     """
 
     __tablename__ = "shadow_inference"
@@ -74,6 +76,29 @@ class ShadowInference(Base):
     fill_attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     unfillable: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     outcome_filled_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+
+
+TERMS_STATUSES = ("unreviewed", "allowed", "restricted")
+
+
+class StoryText(Base):
+    """Full text of one fetched article or filing, kept for private replay only (D12).
+
+    Never exposed through an API and never sent to a hosted service. ``terms_status`` records whether the
+    source's terms have been reviewed. ``text_z`` is the UTF-8 text compressed with zlib.
+    """
+
+    __tablename__ = "story_text"
+
+    body_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    url: Mapped[Optional[str]] = mapped_column(Text)
+    source: Mapped[str] = mapped_column(String, nullable=False, index=True)
+    doc_kind: Mapped[Optional[str]] = mapped_column(String)
+    published_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    fetched_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    chars: Mapped[int] = mapped_column(Integer, nullable=False)
+    text_z: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    terms_status: Mapped[str] = mapped_column(String, default="unreviewed", nullable=False)
 
 
 def _add_missing_columns(engine: Engine) -> None:

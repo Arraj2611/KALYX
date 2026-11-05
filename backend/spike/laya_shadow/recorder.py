@@ -1,4 +1,6 @@
 """Write shadow observations, deduplicated per (symbol, headline hash)."""
+import hashlib
+import zlib
 from datetime import datetime
 from typing import Callable
 
@@ -6,7 +8,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from laya_shadow.headlines import headline_hash
-from laya_shadow.models import ShadowInference
+from laya_shadow.models import TERMS_STATUSES, ShadowInference, StoryText
 
 
 class ShadowRecorder:
@@ -60,3 +62,45 @@ class ShadowRecorder:
                 .first()
                 is not None
             )
+
+    def save_text(self, text: str, url: str | None, source: str, doc_kind: str, published_at: datetime) -> str | None:
+        """Keep the full text compressed in ``story_text``. Returns its sha256 hex, or None if it is blank.
+
+        Idempotent on the hash. Unpaired surrogates become replacement characters so the text always encodes.
+        """
+        if not text.strip():
+            return None
+        raw = text.encode("utf-8", "replace")
+        body_hash = hashlib.sha256(raw).hexdigest()
+        row = StoryText(
+            body_hash=body_hash,
+            url=url,
+            source=source,
+            doc_kind=doc_kind,
+            published_at=published_at,
+            chars=len(text),
+            text_z=zlib.compress(raw),
+        )
+        with self._factory() as session:
+            if session.get(StoryText, body_hash) is not None:
+                return body_hash
+            session.add(row)
+            try:
+                session.commit()
+            except IntegrityError:  # a concurrent writer stored the same text first
+                session.rollback()
+        return body_hash
+
+    def load_text(self, body_hash: str) -> str | None:
+        with self._factory() as session:
+            row = session.get(StoryText, body_hash)
+            return None if row is None else zlib.decompress(row.text_z).decode("utf-8")
+
+    def set_terms_status(self, source: str, status: str) -> int:
+        """Set ``terms_status`` on every stored text of a source. Returns how many rows changed."""
+        if status not in TERMS_STATUSES:
+            raise ValueError(f"terms_status must be one of {TERMS_STATUSES}, got {status!r}")
+        with self._factory() as session:
+            count = session.query(StoryText).filter_by(source=source).update({"terms_status": status})
+            session.commit()
+            return count
