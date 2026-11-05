@@ -137,3 +137,24 @@ async def test_decision_log_lines_take_their_time_from_the_injected_clock(tmp_pa
     lines = [json.loads(line) for line in log_file.read_text().splitlines()]
     assert lines and {line["timestamp"] for line in lines} == {clock().isoformat()}
     assert log_file.name == "decisions-2026-03-10.log"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("start", [datetime(2020, 1, 15, 4, 30, tzinfo=UTC), datetime(2031, 6, 20, 4, 30, tzinfo=UTC)])
+async def test_logged_decision_row_is_stamped_by_the_clock_and_counted_on_that_day_only(tmp_path, monkeypatch, start):
+    monkeypatch.chdir(tmp_path)
+    clock = ControlledClock(start)
+    pod, session = make_pod(tmp_path, clock)
+
+    await pod._decision_logger.log_decision(
+        account_name="paper_test", symbol="LOGGED", signal="BUY", action=DecisionAction.EXECUTED,
+        confidence=0.8, reasoning="r", market_state={},
+    )
+
+    (row,) = session.query(DecisionLog).all()
+    stamped = row.timestamp if row.timestamp.tzinfo else row.timestamp.replace(tzinfo=UTC)
+    assert stamped == start  # not the wall time the database would default to
+    assert [d["symbol"] for d in pod._todays_decisions([]) if d["action"] == "executed"] == ["LOGGED"]
+
+    clock.advance(timedelta(days=1))  # the next IST day
+    assert [d for d in pod._todays_decisions([]) if d["action"] == "executed"] == []

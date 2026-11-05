@@ -79,7 +79,9 @@ class DecisionLogger:
         int
             The ``id`` of the newly created ``DecisionLog`` row.
         """
+        now = self._clock()
         entry = DecisionLog(
+            timestamp=now,  # the injected clock, not the database's wall-clock default
             account_name=account_name,
             symbol=symbol,
             signal=signal,
@@ -99,7 +101,7 @@ class DecisionLogger:
 
         log_entry = {
             "id": entry.id,
-            "timestamp": self._clock().isoformat(),
+            "timestamp": now.isoformat(),
             "account_name": account_name,
             "symbol": symbol,
             "signal": signal,
