@@ -1,0 +1,81 @@
+"""Replayed code must take its time from the injected clock, never from the wall.
+
+A static scan (nothing is imported or executed): any call to datetime.now, datetime.utcnow, time.time or
+date.today in a replayed module fails, unless the enclosing function is listed in ALLOWED with a reason.
+"""
+
+import ast
+from pathlib import Path
+
+BACKEND = Path(__file__).resolve().parents[2]
+
+REPLAYED = [
+    "app/agents/pod.py",
+    "app/agents/guardian.py",
+    "app/agents/executor.py",
+    "app/agents/analyst.py",
+    "app/agents/base.py",
+    "app/agents/debate.py",
+    "app/agents/memory.py",
+    "app/decisions/logger.py",
+    "app/markets/calendar.py",
+    "app/control/killswitch.py",
+    "app/brokers/paper/adapter.py",
+]
+
+FORBIDDEN = {("datetime", "now"), ("datetime", "utcnow"), ("time", "time"), ("date", "today")}
+
+# (file, enclosing function) -> why a wall-clock read is acceptable there
+ALLOWED = {
+    ("app/agents/guardian.py", "run"): "fallback when context.now is None (callers outside the pod)",
+    ("app/agents/executor.py", "run"): "fallback when context.now is None (callers outside the pod)",
+    ("app/agents/pod.py", "__init__"): "the default clock when none is injected",
+    ("app/decisions/logger.py", "__init__"): "the default clock when none is injected",
+    ("app/agents/memory.py", "end_of_session_review"): "report-only date label, not a decision input",
+}
+
+
+def wall_clock_calls(path: Path):
+    """Return (function, line, call) for each forbidden call; function is the innermost def, or <module>."""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    found = []
+
+    def visit(node, function):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            function = node.name
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            owner = node.func.value
+            owner_name = owner.id if isinstance(owner, ast.Name) else getattr(owner, "attr", None)
+            if (owner_name, node.func.attr) in FORBIDDEN:
+                found.append((function, node.lineno, f"{owner_name}.{node.func.attr}"))
+        for child in ast.iter_child_nodes(node):
+            visit(child, function)
+
+    visit(tree, "<module>")
+    return found
+
+
+def test_replayed_modules_never_read_wall_time():
+    offenders = []
+    used = set()
+    for relative in REPLAYED:
+        for function, line, call in wall_clock_calls(BACKEND / relative):
+            if (relative, function) in ALLOWED:
+                used.add((relative, function))
+            else:
+                offenders.append(f"{relative}:{line} {call}() in {function}()")
+    assert not offenders, "wall-clock reads in replayed code:\n" + "\n".join(offenders)
+    assert used == set(ALLOWED), f"stale ALLOWED entries: {sorted(set(ALLOWED) - used)}"
+
+
+def test_the_scan_catches_each_forbidden_call(tmp_path):
+    source = tmp_path / "bad.py"
+    source.write_text(
+        "import time, datetime\n"
+        "from datetime import date\n"
+        "def f():\n"
+        "    datetime.datetime.now(); datetime.datetime.utcnow(); time.time(); date.today()\n"
+    )
+    assert [c for _, _, c in wall_clock_calls(source)] == [
+        "datetime.now", "datetime.utcnow", "time.time", "date.today",
+    ]

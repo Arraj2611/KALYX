@@ -84,7 +84,7 @@ class ExecutorAgent(BaseAgent):
             market_state=market_state,
             reasoning=reasoning,
             confidence=confidence,
-            timestamp=datetime.now(timezone.utc),
+            timestamp=context.now or datetime.now(timezone.utc),
         )
 
         held: Position | None = None

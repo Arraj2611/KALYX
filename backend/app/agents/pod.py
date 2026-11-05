@@ -122,7 +122,7 @@ class AgentPod:
             )
 
         # Decision logger — wraps DB writes and optional alerts
-        self._decision_logger = DecisionLogger(db=db, alert_service=alert_service)
+        self._decision_logger = DecisionLogger(db=db, alert_service=alert_service, clock=self._clock)
 
         # Instantiate all agents
         self.analyst = AnalystAgent(
@@ -347,7 +347,7 @@ class AgentPod:
             return positions, margins
 
     async def _finish_cycle(self, result: dict) -> None:
-        self._last_cycle = {**result, "at": datetime.now(timezone.utc).isoformat()}
+        self._last_cycle = {**result, "at": self._clock().isoformat()}
         if result["errors"] and result["errors"] >= max(result["evaluated"], 1):
             message = (
                 f"Eval cycle failed: {result['errors']} error(s) across "
@@ -551,7 +551,7 @@ class AgentPod:
         closed today counts today. Entries carry no P&L and only count as trades.
         """
         zone = ZoneInfo(self.config.get("timezone", "Asia/Kolkata"))
-        day_start = datetime.now(zone).replace(hour=0, minute=0, second=0, microsecond=0)
+        day_start = self._clock().astimezone(zone).replace(hour=0, minute=0, second=0, microsecond=0)
         rows = (
             self._db.query(DecisionLog)
             .filter(

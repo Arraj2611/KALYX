@@ -26,6 +26,7 @@ from typing import Any, Optional
 from sqlalchemy.orm import Session
 
 from app.decisions.models import DecisionAction, DecisionLog
+from harness.clock import Clock
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +39,7 @@ class DecisionLogger:
         log_base_dir: Root directory for file-based logs (default: "logs").
         alert_service: Optional TelegramAlertService instance.  When supplied,
             FAILED and REJECTED decisions trigger a Telegram alert.
+        clock: Source of the logged timestamp and the log file's day; defaults to the wall clock.
     """
 
     def __init__(
@@ -45,7 +47,9 @@ class DecisionLogger:
         db: Session,
         log_base_dir: str = "logs",
         alert_service=None,
+        clock: Clock | None = None,
     ) -> None:
+        self._clock: Clock = clock or (lambda: datetime.now(timezone.utc))
         self._db = db
         self._log_base_dir = log_base_dir
         self._alert_service = alert_service
@@ -95,7 +99,7 @@ class DecisionLogger:
 
         log_entry = {
             "id": entry.id,
-            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "timestamp": self._clock().isoformat(),
             "account_name": account_name,
             "symbol": symbol,
             "signal": signal,
@@ -164,7 +168,7 @@ class DecisionLogger:
 
     def _write_log_file(self, account_name: str, entry: dict) -> None:
         """Append a JSON line to the per-account daily log file."""
-        today = date.today().strftime("%Y-%m-%d")
+        today = self._clock().strftime("%Y-%m-%d")
         log_dir = os.path.join(self._log_base_dir, "accounts", account_name)
         os.makedirs(log_dir, exist_ok=True)
         log_path = os.path.join(log_dir, f"decisions-{today}.log")
