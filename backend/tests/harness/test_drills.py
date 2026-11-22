@@ -209,3 +209,17 @@ def test_format_report_lists_details_only_under_failed_drills():
 
     assert "ignored" not in text
     assert text.splitlines()[-2:] == ["      line one", "      line two"]
+
+
+def test_the_drill_child_runs_like_the_mutation_child():
+    from harness.drills import _PLUGIN_ARGS, _child_env
+
+    assert _child_env()["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] == "1"
+    assert _PLUGIN_ARGS == ["-p", "pytest_asyncio.plugin"]
+
+
+def test_the_exit_under_halt_tests_are_marked_s1():
+    found = collect_drill_tests()["S1"]
+
+    assert "tests/agents/test_core_cycle.py::test_halt_does_not_stop_the_stop_loss" in found
+    assert "tests/agents/test_guardian.py::test_guardian_allows_exit_when_halted" in found

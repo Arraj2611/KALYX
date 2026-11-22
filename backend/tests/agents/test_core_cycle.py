@@ -383,6 +383,7 @@ async def test_halt_blocks_new_entries_with_a_position_open(world):
     assert world.rows(action="blocked")[-1].skip_reason == "kill_switch"
 
 
+@pytest.mark.drill("S1")
 @pytest.mark.asyncio
 async def test_halt_does_not_stop_the_stop_loss(world):
     await world.pod.run_cycle()

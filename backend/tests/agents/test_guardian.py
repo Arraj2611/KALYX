@@ -301,6 +301,7 @@ def test_guardian_blocks_entry_when_halted_with_reason_kill_switch():
     assert result.action == "BLOCK" and result.data["reason"] == "kill_switch"
 
 
+@pytest.mark.drill("S1")
 def test_guardian_allows_exit_when_halted():
     context = entry_context(halted=True, signals={"signal": "EXIT", "confidence": 0.5})
     assert guarded().run(context).action == "ALLOW"

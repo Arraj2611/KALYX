@@ -3,7 +3,6 @@
 Each drill is a test marked ``pytest.mark.drill("S<n>")``; ``harness.drills`` finds them by that marker.
 """
 
-import asyncio
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
@@ -14,7 +13,7 @@ from harness.fixtures import plumbing_day
 from harness.recording import PRICE_TICK, price_source_from_store
 from harness.replay import PricePoint, ReplayDataError, replay
 from harness.store import EventStore, make_session_factory
-from tests.agents.test_core_cycle import positions, signal, world  # noqa: F401  (fixtures)
+from tests.agents.test_core_cycle import positions, world  # noqa: F401  (fixtures)
 
 
 @pytest.mark.drill("S4")

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import importlib.util
 import os
 import subprocess
 import sys
@@ -46,14 +47,14 @@ DRILLS: dict[str, DrillSpec] = dict(
             "Price feed dies with a position open",
             "stop monitor alerts; flatten still closes or reports what is left; no fill at zero",
         ),
-        _drill("S4", "Model endpoint down for a day", "no new risk; stops and exits work", "new"),
+        _drill("S4", "Model endpoint down for a day", "the monitor-path stop still closes a position with the model endpoint down, and no entry is placed", "new"),
         _drill("S5", "Model returns malformed, empty or adversarial output", 'degrades to "do nothing"', "new"),
         _drill(
             "S6",
             "Two writers race (cycle, monitor, flatten, manual order)",
-            "one close per position, no double sell",
+            "cycle and monitor never double-close a position",
         ),
-        _drill("S7", "Clock skew or a stale available_time", "replay refuses to run; live flags it", "new"),
+        _drill("S7", "Clock skew or a stale available_time", "replay refuses data from the future (the live flags-it half is not drilled)", "new"),
         _drill("S8", "Unknown exchange or holiday in the calendar", "stops stay on; entries follow the gate"),
         _drill(
             "S9",
@@ -129,7 +130,13 @@ def _child_env() -> dict[str, str]:
     env = dict(os.environ)
     env.setdefault("ZERODHA_API_KEY", "x")
     env.setdefault("ZERODHA_API_SECRET", "y")
+    # Same as the mutation child: machine-wide pytest plugins add import time and can change behaviour, so
+    # autoload is off and the one plugin the async drills need is named explicitly (see _PLUGIN_ARGS).
+    env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
     return env
+
+
+_PLUGIN_ARGS = ["-p", "pytest_asyncio.plugin"] if importlib.util.find_spec("pytest_asyncio") else []
 
 
 DEFAULT_TIMEOUT_S = 600.0
@@ -179,7 +186,7 @@ class _ChildRun:
 def _run_child(node_ids: list[str], timeout_s: float) -> _ChildRun:
     with tempfile.TemporaryDirectory() as scratch:
         junit = Path(scratch) / "drills.xml"
-        command = [sys.executable, "-m", "pytest", *node_ids, "-q", "-p", "no:cacheprovider", f"--junitxml={junit}"]
+        command = [sys.executable, "-m", "pytest", *node_ids, "-q", "-p", "no:cacheprovider", *_PLUGIN_ARGS, f"--junitxml={junit}"]
         try:
             done = subprocess.run(
                 command,
