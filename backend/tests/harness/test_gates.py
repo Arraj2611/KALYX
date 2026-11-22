@@ -397,3 +397,76 @@ def test_cli_exits_two_on_an_invalid_metrics_or_gates_file(tmp_path, capsys):
     bad_gates = write(tmp_path, GOOD.replace('op: ">="', 'op: "~"'))
     assert main(["--metrics", str(write_metrics(tmp_path, {}, name="ok.json")), "--gates", str(bad_gates)]) == 2
     assert capsys.readouterr().err
+
+
+# ---- review round 1: Gate validates itself; huge or deep input exits 2 --------------------------------------
+
+
+@pytest.mark.parametrize("op", ["==", "!=", "=>", "gte", ""])
+def test_gate_rejects_an_unknown_op_at_construction(op):
+    with pytest.raises(ValueError, match="G-bad"):
+        Gate(id="G-bad", level="t", metric="m", op=op, threshold=5.0, data_class="any")
+
+
+@pytest.mark.parametrize("data_class", ["FORWARD", "plumbing_only", "live", ""])
+def test_gate_rejects_an_unknown_data_class_at_construction(data_class):
+    with pytest.raises(ValueError, match="G-bad"):
+        Gate(id="G-bad", level="t", metric="m", op=">=", threshold=5.0, data_class=data_class)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"id": ""},
+        {"metric": ""},
+        {"threshold": float("nan")},
+        {"threshold": float("inf")},
+        {"threshold": True},
+        {"threshold": "5"},
+        {"threshold": 10**400},
+        {"min_n": -1},
+        {"min_n": 2.5},
+        {"min_n": True},
+    ],
+)
+def test_gate_rejects_other_bad_fields_at_construction(kwargs):
+    fields = {"id": "G-bad", "level": "t", "metric": "m", "op": ">=", "threshold": 5.0, "data_class": "any", "min_n": 0}
+    fields.update(kwargs)
+    with pytest.raises(ValueError):
+        Gate(**fields)
+
+
+def test_hand_built_gate_with_a_valid_shape_still_evaluates():
+    assert status_of(Gate("G-ok", "t", "m", "<", 5, "forward", 0), mv(1.0)) == "pass"
+
+
+def test_metrics_value_too_large_for_a_float_is_a_value_error(tmp_path):
+    path = write_metrics(tmp_path, '{"m": {"value": 1' + "0" * 400 + ', "data_class": "forward", "n_effective": 1}}')
+    with pytest.raises(ValueError, match="m"):
+        load_metrics(path)
+
+
+def test_gate_threshold_too_large_for_a_float_is_a_value_error_naming_the_gate(tmp_path):
+    with pytest.raises(ValueError, match="G-a"):
+        load_gates(write(tmp_path, GOOD.replace("threshold: 0.5", "threshold: 1" + "0" * 400)))
+
+
+def test_cli_exits_two_without_a_traceback_for_a_huge_metric_value(tmp_path, capsys):
+    path = write_metrics(tmp_path, '{"m": {"value": 1' + "0" * 400 + ', "data_class": "forward", "n_effective": 1}}')
+    assert main(["--metrics", str(path), "--gates", str(write(tmp_path, GOOD))]) == 2
+    err = capsys.readouterr().err
+    assert "Traceback" not in err and len(err.strip().splitlines()) == 1
+
+
+def test_cli_exits_two_for_a_huge_gate_threshold(tmp_path, capsys):
+    gates = write(tmp_path, GOOD.replace("threshold: 0.5", "threshold: 1" + "0" * 400))
+    assert main(["--metrics", str(write_metrics(tmp_path, {})), "--gates", str(gates)]) == 2
+    err = capsys.readouterr().err
+    assert "Traceback" not in err and len(err.strip().splitlines()) == 1
+
+
+def test_cli_exits_two_for_deeply_nested_json(tmp_path, capsys):
+    path = write_metrics(tmp_path, "[" * 100000 + "]" * 100000)
+    assert main(["--metrics", str(path), "--gates", str(write(tmp_path, GOOD))]) == 2
+    err = capsys.readouterr().err
+    assert "Traceback" not in err and len(err.strip().splitlines()) == 1

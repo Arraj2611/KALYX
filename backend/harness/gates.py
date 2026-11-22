@@ -43,6 +43,23 @@ class Gate:
     data_class: Literal["forward", "any"]
     min_n: int = 0
 
+    def __post_init__(self) -> None:
+        name = self.id if isinstance(self.id, str) and self.id else repr(self.id)
+        for field in ("id", "level", "metric"):
+            value = getattr(self, field)
+            if not isinstance(value, str) or not value:
+                raise ValueError(f"gate {name}: {field} must be a non-empty string")
+        if self.op not in OPS:
+            raise ValueError(f"gate {name}: unknown op {self.op!r}, expected one of {', '.join(OPS)}")
+        if self.data_class not in GATE_DATA_CLASSES:
+            raise ValueError(
+                f"gate {name}: unknown data_class {self.data_class!r}, expected one of {', '.join(GATE_DATA_CLASSES)}"
+            )
+        if not _is_finite_number(self.threshold):
+            raise ValueError(f"gate {name}: threshold must be a finite number, got {self.threshold!r}")
+        if not _is_count(self.min_n):
+            raise ValueError(f"gate {name}: min_n must be a non-negative integer, got {self.min_n!r}")
+
 
 @dataclass(frozen=True)
 class MetricValue:
@@ -82,6 +99,16 @@ def _is_number(value: object) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
+def _is_finite_number(value: object) -> bool:
+    """A real number that is finite and fits a float (a huge int overflows float and is not usable)."""
+    if not _is_number(value):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
 def _is_count(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
@@ -100,29 +127,18 @@ def _parse_gate(entry: object, index: int) -> Gate:
     unknown = sorted(str(k) for k in entry if k not in _ALLOWED)
     if unknown:
         raise ValueError(f"gate {name}: unknown field(s) {', '.join(unknown)}")
-    for field in ("id", "level", "metric"):
-        if not isinstance(entry[field], str) or not entry[field]:
-            raise ValueError(f"gate {name}: {field} must be a non-empty string")
-    if entry["op"] not in OPS:
-        raise ValueError(f"gate {name}: unknown op {entry['op']!r}, expected one of {', '.join(OPS)}")
-    if entry["data_class"] not in GATE_DATA_CLASSES:
-        raise ValueError(
-            f"gate {name}: unknown data_class {entry['data_class']!r}, expected one of {', '.join(GATE_DATA_CLASSES)}"
-        )
     threshold = entry["threshold"]
-    if not _is_number(threshold) or not math.isfinite(threshold):
-        raise ValueError(f"gate {name}: threshold must be a finite number, got {threshold!r}")
-    min_n = entry.get("min_n", 0)
-    if not _is_count(min_n):
-        raise ValueError(f"gate {name}: min_n must be a non-negative integer, got {min_n!r}")
+    if _is_finite_number(threshold):
+        threshold = float(threshold)  # may not overflow: _is_finite_number just proved it fits
+    # Gate.__post_init__ is the one place that validates the fields and names the gate in the error.
     return Gate(
         id=entry["id"],
         level=entry["level"],
         metric=entry["metric"],
         op=entry["op"],
-        threshold=float(threshold),
+        threshold=threshold,
         data_class=entry["data_class"],
-        min_n=min_n,
+        min_n=entry.get("min_n", 0),
     )
 
 
@@ -164,6 +180,10 @@ def load_metrics(path: Path) -> dict[str, MetricValue]:
             raise ValueError(f"metric {name}: expected an object with value, data_class and n_effective")
         if not _is_number(entry["value"]):
             raise ValueError(f"metric {name}: value must be a number, got {entry['value']!r}")
+        try:
+            value = float(entry["value"])
+        except OverflowError:
+            raise ValueError(f"metric {name}: value is too large for a float") from None
         if entry["data_class"] not in METRIC_DATA_CLASSES:
             raise ValueError(
                 f"metric {name}: unknown data_class {entry['data_class']!r}, expected one of "
@@ -171,7 +191,7 @@ def load_metrics(path: Path) -> dict[str, MetricValue]:
             )
         if not _is_count(entry["n_effective"]):
             raise ValueError(f"metric {name}: n_effective must be a non-negative integer, got {entry['n_effective']!r}")
-        metrics[name] = MetricValue(float(entry["value"]), entry["data_class"], entry["n_effective"])
+        metrics[name] = MetricValue(value, entry["data_class"], entry["n_effective"])
     return metrics
 
 
@@ -185,7 +205,9 @@ def _compare(op: str, value: float, threshold: float) -> bool:
         return value <= threshold
     if op == ">":
         return value > threshold
-    return value < threshold
+    if op == "<":
+        return value < threshold
+    raise ValueError(f"unknown op {op!r}")
 
 
 def _cannot(gate: Gate, reason: str) -> GateResult:
@@ -233,8 +255,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         now = datetime.fromisoformat(args.now) if args.now else datetime.now(timezone.utc)
         gates, gates_hash = load_gates(args.gates)
         metrics = load_metrics(args.metrics)
-    except (OSError, ValueError) as exc:
-        print(f"gates: {exc}", file=sys.stderr)
+    except (OSError, ValueError, ArithmeticError, RecursionError) as exc:
+        print(f"gates: {type(exc).__name__}: {exc}".splitlines()[0], file=sys.stderr)
         return 2
     report = evaluate_gates(gates, metrics, now, gates_hash=gates_hash)
     for r in report.results:
