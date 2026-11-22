@@ -187,6 +187,34 @@ async def test_log_writes_to_file(mock_db, tmp_log_dir):
     assert data["account_name"] == "paper_test"
 
 
+@pytest.mark.asyncio
+async def test_log_file_day_is_the_clocks_local_date_not_its_utc_date(mock_db, tmp_log_dir):
+    """The file's day is the clock's moment in the machine's local zone (as date.today() was)."""
+    from datetime import datetime, timezone
+
+    # A moment 30 minutes into (or before the end of) a local day, so the UTC date differs from
+    # the local date on any machine whose zone is not UTC. The clock itself returns aware UTC.
+    local_offset = datetime(2026, 3, 10, 12, 0).astimezone().utcoffset()
+    naive_local = datetime(2026, 3, 10, 0, 30) if local_offset.total_seconds() >= 0 else datetime(2026, 3, 10, 23, 30)
+    moment = naive_local.astimezone().astimezone(timezone.utc)
+    logger = DecisionLogger(db=mock_db, log_base_dir=tmp_log_dir, clock=lambda: moment)
+
+    await logger.log_decision(
+        account_name="paper_test",
+        symbol="NIFTY25JANFUT",
+        signal="LONG",
+        action=DecisionAction.EXECUTED,
+        confidence=0.75,
+        reasoning="Breakout confirmed",
+        market_state={},
+    )
+
+    expected = moment.astimezone().strftime("%Y-%m-%d")
+    assert expected == "2026-03-10"
+    log_path = os.path.join(tmp_log_dir, "accounts", "paper_test", f"decisions-{expected}.log")
+    assert os.path.exists(log_path), f"Log file not found: {log_path}"
+
+
 # ---------------------------------------------------------------------------
 # Test: fill_hindsight updates outcome fields and computes was_correct
 # ---------------------------------------------------------------------------

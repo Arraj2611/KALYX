@@ -136,7 +136,7 @@ async def test_decision_log_lines_take_their_time_from_the_injected_clock(tmp_pa
     (log_file,) = (tmp_path / "logs" / "accounts" / "paper_test").glob("decisions-*.log")
     lines = [json.loads(line) for line in log_file.read_text().splitlines()]
     assert lines and {line["timestamp"] for line in lines} == {clock().isoformat()}
-    assert log_file.name == "decisions-2026-03-10.log"
+    assert log_file.name == f"decisions-{clock().astimezone().strftime('%Y-%m-%d')}.log"  # the local date, as before
 
 
 @pytest.mark.asyncio

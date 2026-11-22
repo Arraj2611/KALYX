@@ -171,7 +171,7 @@ class DecisionLogger:
 
     def _write_log_file(self, account_name: str, entry: dict) -> None:
         """Append a JSON line to the per-account daily log file."""
-        today = self._clock().strftime("%Y-%m-%d")
+        today = self._clock().astimezone().strftime("%Y-%m-%d")  # machine-local day, as date.today() was
         log_dir = os.path.join(self._log_base_dir, "accounts", account_name)
         os.makedirs(log_dir, exist_ok=True)
         log_path = os.path.join(log_dir, f"decisions-{today}.log")
