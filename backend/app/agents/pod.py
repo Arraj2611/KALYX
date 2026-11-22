@@ -70,6 +70,7 @@ class AgentPod:
         intelligence_builder: Any = None,
         clock: Any = None,
         calendar: MarketCalendar | None = None,
+        llm_router: Any = None,
     ) -> None:
         self.account_name = account_name
         self.adapter = adapter
@@ -102,8 +103,8 @@ class AgentPod:
         llm_cfg = agent_cfg.get("llm", {})
         prompts_dir = agent_cfg.get("prompts_dir", "prompts/defaults")
 
-        # Build LLM router
-        self.llm_router = LLMRouter(llm_cfg)
+        # Build LLM router (an injected one, such as a cassette router, replaces the real one)
+        self.llm_router = llm_router if llm_router is not None else LLMRouter(llm_cfg)
 
         # Register named debate models when debate is enabled
         debate_cfg = agent_cfg.get("debate", {})
