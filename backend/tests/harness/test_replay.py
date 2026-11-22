@@ -2,7 +2,7 @@
 
 import json
 from dataclasses import replace
-from datetime import timedelta, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -10,7 +10,7 @@ import harness.replay as replay_module
 from harness.cassette import Cassette, CassetteRouter, MissingCassetteEntry
 from harness.clock import ControlledClock
 from harness.fixtures import plumbing_day, write_stub_prompts
-from harness.replay import PricePoint, ReplayDataError, RunRecord, replay
+from harness.replay import PricePoint, ReplayDataError, ReplayRunError, RunRecord, replay
 
 REFLECTION = json.dumps(
     {"reflection": "Breakout failed.", "learning": "Cut failed breakouts fast.", "tags": ["breakout"], "pattern": "failed_breakout"}
@@ -75,6 +75,7 @@ async def test_plumbing_day_replays_identically_twice_from_cassettes(recorded, p
     second = await replay(plumbing_day(), cassette_router(path, "cassette"), prompts_dir=prompts)
     third = await replay(plumbing_day(), cassette_router(path, "cassette"), prompts_dir=prompts)
 
+    assert [d["signal"] for d in first.decisions if d["action"] == "executed"] == ["BUY", "EXIT"]
     assert second.digest() == third.digest() == first.digest()
     assert second == third == first
 
@@ -211,3 +212,71 @@ def test_plumbing_day_is_a_weekday_session_in_ist():
     while moment < spec.end:
         assert calendar.is_open("NSE", moment), f"{moment} is outside NSE hours"
         moment += spec.step
+
+
+class FailingRouter(ScriptedAnalyst):
+    """Raises a plain error (not a cassette miss) on the analyst's first call."""
+
+    async def generate(self, prompt, system_prompt="", tier="quick"):
+        if "analyst agent" in system_prompt:
+            raise RuntimeError("model backend exploded")
+        return await super().generate(prompt, system_prompt, tier)
+
+
+@pytest.mark.asyncio
+async def test_replay_raises_when_a_step_reports_errors(tmp_path, prompts):
+    router = cassette_router(tmp_path / "c.jsonl", "live", FailingRouter())
+
+    with pytest.raises(ReplayRunError, match="errors"):
+        await replay(plumbing_day(), router, prompts_dir=prompts)
+
+
+@pytest.mark.asyncio
+async def test_replay_raises_when_a_memory_update_fails(tmp_path, prompts):
+    class BadReflection(ScriptedAnalyst):
+        async def generate(self, prompt, system_prompt="", tier="quick"):
+            if "memory agent" in system_prompt:
+                raise RuntimeError("reflection model down")
+            return await super().generate(prompt, system_prompt, tier)
+
+    router = cassette_router(tmp_path / "c.jsonl", "live", BadReflection())
+
+    with pytest.raises(ReplayRunError, match="reflection model down"):
+        await replay(plumbing_day(), router, prompts_dir=prompts)
+
+
+@pytest.mark.asyncio
+async def test_replay_refuses_a_window_outside_market_hours(tmp_path, prompts):
+    spec = plumbing_day()
+    night = timedelta(hours=12)  # 21:30 IST
+    closed = replace(
+        spec,
+        start=spec.start + night,
+        end=spec.end + night,
+        prices={"NIFTY": tuple(PricePoint(p.time + night, p.price) for p in spec.prices["NIFTY"])},
+    )
+
+    with pytest.raises(ReplayDataError, match="market hours"):
+        await replay(closed, cassette_router(tmp_path / "c.jsonl", "cassette"), prompts_dir=prompts)
+
+
+@pytest.mark.asyncio
+async def test_exit_row_is_stamped_with_the_controlled_clock_not_the_wall(recorded, monkeypatch):
+    _, record_once = recorded
+    spec = plumbing_day()
+    stored = []
+    real_rows = replay_module._decision_rows
+
+    def spy(session):
+        for row in session.query(replay_module.DecisionLog).filter_by(signal="EXIT").all():
+            stored.append((row.timestamp, row.trade_context["timestamp"]))
+        return real_rows(session)
+
+    monkeypatch.setattr(replay_module, "_decision_rows", spy)
+
+    await record_once()
+
+    stop_step = spec.start + spec.step * 2  # the price drops through the stop at the third step
+    (row_time, context_time), = stored
+    assert datetime.fromisoformat(context_time) == stop_step
+    assert row_time.replace(tzinfo=timezone.utc) == stop_step

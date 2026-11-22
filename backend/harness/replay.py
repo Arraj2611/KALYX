@@ -41,6 +41,10 @@ class ReplayDataError(ValueError):
     """The replay spec cannot produce an honest run (bad window, bad step, or no price to start from)."""
 
 
+class ReplayRunError(RuntimeError):
+    """The pod reported errors while replaying: the run is broken, so its record must not be trusted."""
+
+
 @dataclass(frozen=True)
 class PricePoint:
     time: datetime
@@ -107,16 +111,20 @@ def _price_store(spec: ReplaySpec) -> EventStore:
     return store
 
 
-class _MissTripwire:
-    """Passes calls to the router and remembers a missing cassette entry.
+class _FailureTripwire:
+    """Passes calls to the router and remembers the first one that raised.
 
-    The pod catches per-symbol errors and carries on, which would let a replay with a changed prompt finish
-    as if nothing was wrong. The runner re-raises the first miss instead.
+    The pod catches per-symbol errors and memory-update errors and carries on, which would let a replay with a
+    changed prompt (or a broken model call) finish as if nothing was wrong. The runner re-raises instead:
+    a missing cassette entry as itself, anything else as ``ReplayRunError``.
     """
 
     def __init__(self, inner: Any) -> None:
         self._inner = inner
-        self.miss: MissingCassetteEntry | None = None
+        self.failure: Exception | None = None
+
+    def note(self, exc: Exception) -> None:
+        self.failure = self.failure or exc
 
     def register_model(self, name: str, model: str) -> None:
         self._inner.register_model(name, model)
@@ -124,23 +132,27 @@ class _MissTripwire:
     async def generate(self, prompt: str, system_prompt: str = "", tier: str = "quick") -> str:
         try:
             return await self._inner.generate(prompt, system_prompt, tier)
-        except MissingCassetteEntry as exc:
-            self.miss = self.miss or exc
+        except Exception as exc:
+            self.note(exc)
             raise
 
     async def generate_with_model(self, prompt: str, system_prompt: str, model_name: str) -> str:
         try:
             return await self._inner.generate_with_model(prompt, system_prompt, model_name)
-        except MissingCassetteEntry as exc:
-            self.miss = self.miss or exc
+        except Exception as exc:
+            self.note(exc)
             raise
 
     async def aclose(self) -> None:
         await self._inner.aclose()
 
     def raise_if_missed(self) -> None:
-        if self.miss is not None:
-            raise self.miss
+        if isinstance(self.failure, MissingCassetteEntry):
+            raise self.failure
+
+    def raise_if_failed(self, moment: datetime) -> None:
+        if self.failure is not None:
+            raise ReplayRunError(f"step {moment.isoformat()}: {self.failure!r}") from self.failure
 
 
 @contextmanager
@@ -195,7 +207,7 @@ async def replay(spec: ReplaySpec, router: Any, *, prompts_dir: Path, ledger: An
     engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
     Base.metadata.create_all(engine)
     session = sessionmaker(bind=engine)()
-    tripwire = _MissTripwire(router)
+    tripwire = _FailureTripwire(router)
     try:
         adapter = PaperAdapter(
             {"initial_capital": paper.get("initial_capital", 1_000_000), "slippage_pct": paper.get("slippage_pct", 0)},
@@ -210,14 +222,36 @@ async def replay(spec: ReplaySpec, router: Any, *, prompts_dir: Path, ledger: An
             calendar=MarketCalendar(),
             llm_router=tripwire,
         )
+        # The pod logs a failed memory update and carries on; the wrapper keeps the first one for the runner.
+        store_outcome = pod.memory.store_outcome
+
+        async def watched_store_outcome(**kwargs: Any) -> Any:
+            try:
+                return await store_outcome(**kwargs)
+            except Exception as exc:
+                tripwire.note(exc)
+                raise
+
+        pod.memory.store_outcome = watched_store_outcome
         with _scratch_cwd():
             moment = spec.start
+            steps = closed_steps = 0
             while moment < spec.end:
                 clock.set(moment)
                 await pod._monitor_tick()
-                await pod.run_cycle()
+                result = await pod.run_cycle()
+                steps += 1
+                closed_steps += 1 if result.get("skipped_closed") else 0
                 tripwire.raise_if_missed()
+                if result.get("errors"):
+                    raise ReplayRunError(
+                        f"step {moment.isoformat()}: {result['errors']} errors of {result['evaluated']} "
+                        f"symbols evaluated" + (f" ({tripwire.failure!r})" if tripwire.failure else "")
+                    )
+                tripwire.raise_if_failed(moment)
                 moment += spec.step
+            if closed_steps == steps:
+                raise ReplayDataError(f"{spec.name}: the window {spec.start} to {spec.end} never overlaps market hours")
             decisions, realised = _decision_rows(session)
         positions = await adapter.get_positions()
     finally:

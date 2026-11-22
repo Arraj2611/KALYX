@@ -467,6 +467,7 @@ class AgentPod:
             debate_result=None,
             guardian_verdict={"exit": True},
             config=agent_cfg,
+            now=self._clock(),
         )
         output = await self.executor.run(context)
         if output.action != "EXECUTE":
