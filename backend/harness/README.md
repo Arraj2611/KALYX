@@ -1,0 +1,138 @@
+# harness: replay, drills, gates
+
+The evaluation harness for KALYX (spec: `docs/superpowers/specs/2026-11-05-kalyx-harness-and-evals-design.md`).
+This is level H0: the spine that lets a run be replayed exactly, the safety drills and mutation checks that
+prove the safety tests can fail, and a gate runner that reports. Run everything from `backend/`.
+
+## Rules
+
+- The package must stay free of `deepagents`, `langchain` and `backend/spike` imports. It uses the standard
+  library, SQLAlchemy, numpy, PyYAML and the backend's own `app` package. The collector in `backend/spike`
+  is a separate experiment; the harness reads its output through plain SQL (`import_shadow_db`), never by import.
+- Replayed code never reads the wall clock. It asks an injected `Clock`.
+- A model call in a replay goes through a cassette. A missing entry fails loudly; it is never answered live.
+
+## Modules
+
+**`clock`**: `Clock` is any callable returning a timezone-aware UTC `datetime`; `system_clock` reads the wall
+and `ControlledClock` moves only when told to, and only forward. Example:
+`clock = ControlledClock(datetime(2026, 11, 4, 4, 0, tzinfo=timezone.utc)); clock.advance(timedelta(minutes=15)); clock()`
+gives `2026-11-04T04:15:00+00:00`.
+
+**`store`**: a point-in-time event store. Every item has an `event_time` (when it happened) and an
+`available_time` (when the system could first know it); reads filter on `available_time` only, so a story
+published at 09:00 but first seen at 12:00 does not exist for an 11:00 replay. `EventStore.add` returns False
+for a duplicate `(kind, key)`. Example:
+`store = EventStore(make_session_factory()); store.add("story", "NIFTY|abc", event_time=t0, available_time=t0 + timedelta(hours=3), payload={"headline": "h"})`,
+then `store.as_of(t0 + timedelta(hours=1), kinds=["story"])` returns `[]` and the same call at `t0 + timedelta(hours=3)` returns one item.
+
+**`recording`**: `RecordingPriceSource` wraps a live price source and stores each price as a `price_tick`
+stamped with the injected clock; `price_source_from_store` is the replay side, returning the latest tick
+available as of the clock (0.0 when none); `import_shadow_db` copies the collector's stories into the store
+(`observed_at` becomes `available_time`) using read-only SQL and can be repeated. Example:
+`source = price_source_from_store(store, clock); await source(["NIFTY"])` gives `{'NIFTY': 100.0}` once a
+tick at or before the clock exists, and `import_shadow_db("sqlite:///spike/shadow.db", store)` returns
+`{"added": n, "duplicates": m}`.
+
+**`cassette`**: recorded model outputs behind the router interface the agents already call. A `Cassette` is an
+append-only JSON-lines file keyed by `cassette_key(model=, tier=, system_prompt=, prompt=)`;
+`CassetteRouter(cassette, mode, quick_model=, deep_model=, inner=)` has three modes: `live` always calls the
+real router and records, `cassette` only replays and raises `MissingCassetteEntry` on a miss, `mixed`
+replays what it has and records the rest. Example:
+`router = CassetteRouter(Cassette(Path("day.jsonl")), "cassette", quick_model="m", deep_model="m"); await router.generate("p", "s", "quick")`
+returns the recorded answer for that exact model, tier, system prompt and prompt.
+
+**`replay`**: runs a window of recorded prices through a real `AgentPod` on a controlled clock and returns a
+`RunRecord` (decisions, final positions, realised PnL, config hash) with no database ids, order ids or
+timestamps, so two replays of the same inputs have the same `digest()`. The spec carries a `data_class`
+(`forward` or `plumbing_only`). It raises `ReplayDataError` for a window it cannot honestly replay and
+`ReplayRunError` when the pod reports errors. Example:
+`record = await replay(plumbing_day(), CassetteRouter(Cassette(path), "cassette", quick_model="m", deep_model="m"), prompts_dir=prompts)`;
+the exit test `python -m pytest tests/harness/test_replay.py -q -k identically` records the plumbing day once
+and shows the first record, a second replay and a third replay have the same digest.
+
+**`fixtures`**: canned inputs for the runner. `plumbing_day()` is Wednesday 2026-11-04, 09:30 to 10:45 IST in
+15-minute steps, NIFTY only, a price held at 100 then dropped through a stop at 89; the prices are invented
+and the spec is `plumbing_only`, so it tests wiring and says nothing about any strategy. Example:
+`write_stub_prompts(tmp_path / "prompts")` writes one stub prompt per agent and returns the directory to pass
+as `prompts_dir`.
+
+**`ledger`**: the config manifest and the trial ledger. `config_manifest(pod_config=, prompts_dir=, model_ids=)`
+hashes the config, every `*.md` prompt and the model ids into parts and one hash, so any change shows up as a
+different hash; `paper_clock_reset_needed` says whether a manifest change resets the paper-trading clock.
+`TrialLedger` is append-only: every scored run gets a row, so the number of things tried is always known.
+Example: `manifest = config_manifest(pod_config={"a": 1}, prompts_dir=prompts, model_ids=["m"])` gives parts
+`config`, `models`, `prompts`; `TrialLedger(make_session_factory()).register(record, level="L3", label="plumbing_day")`
+returns the row id (`replay(..., ledger=ledger)` registers its own record).
+
+**`drills`**: the safety drill catalogue S1 to S12 and a runner. A drill is a test marked
+`pytest.mark.drill("S<n>")`; marked tests are found by reading syntax trees and run in a child pytest process.
+S9 is `pending` (see below); a drill with no test, or a failing test, makes the run fail. Example:
+`collect_drill_tests()["S4"]` gives
+`['tests/drills/test_new_drills.py::test_model_endpoint_down_places_no_entry_and_stops_still_close']`, and
+`run_drills(["S4"])` gives `{'S4': 'passed'}`.
+
+**`mutation`** and **`mutants`**: a mutation check breaks one safeguard in a copy of the tree and proves a
+named safety test notices; the real tree is never edited. `mutants.MUTANTS` holds the six safeguards (M1 to
+M6). A mutant that survives means its test is too weak; a snippet that is stale raises `ValueError`.
+Example: `MUTANTS[0].id` is `M1-halt-not-rechecked`, and `run_mutant(MUTANTS[0], BACKEND_DIR, workdir)` returns a
+`MutantResult` with `survived=False` when the test failed as it must.
+
+**`gates`** and **`gates.yaml`**: the gate runner reports `pass`, `fail` or `cannot_conclude` for each gate
+against a metrics file; it never changes a stage and never trips the kill switch. A gate cannot be concluded
+when its metric is missing, when the metric is `plumbing_only` data but the gate needs `forward` data, when
+`n_effective` is below the gate's `min_n`, or when the value is not a finite number. `cannot_conclude` is never
+a pass. Thresholds live in `gates.yaml`; the owner changes them in review. Example:
+`gates, h = load_gates(DEFAULT_GATES_PATH); evaluate_gates(gates, {"drill_violations": MetricValue(0.0, "plumbing_only", 12)}, now, gates_hash=h)`
+gives `G-safety-invariants pass` and the other five gates `cannot_conclude`.
+
+## Commands
+
+All from `backend/` unless noted.
+
+| What | Command |
+| --- | --- |
+| Safety drills (S1 to S12; S9 pending) | `python -m harness.drills` |
+| Mutation checks (slow; six mutants) | `KALYX_RUN_SLOW=1 python -m harness.mutation` |
+| Gate report | `python -m harness.gates --metrics metrics.json` |
+| Collector heartbeat | from `backend/spike`: `.venv/Scripts/python -m laya_shadow.heartbeat --max-age-seconds 2700` |
+| Harness tests | `ZERODHA_API_KEY=x ZERODHA_API_SECRET=y python -m pytest tests/harness -q` |
+
+Drills exit 1 on any failed drill or any drill with no test, and 0 otherwise (pending is not a failure).
+Mutation exits 1 if any mutant survives or errors. The gate report exits 0 whatever the verdicts are and 2
+when a file cannot be read or is invalid; `metrics.json` is `{metric: {value, data_class, n_effective}}`.
+The heartbeat check prints one line and exits 0 when the collector's last feed pass is recent enough, 1
+otherwise (missing, stale, corrupt or in the future). Three missed 15-minute passes (2700 s) is the default.
+
+## Text storage (D12)
+
+The collector keeps the full text of fetched articles and filings in the `story_text` table
+(`backend/spike/laya_shadow`), for private replay only, on these conditions:
+
+- private store: the table sits in the collector's own database and nowhere else;
+- provenance fields on every row: `url`, `source`, `doc_kind`, `published_at`, `fetched_at`, `chars` and the
+  sha256 `body_hash` that keys it;
+- `terms_status` defaults to `unreviewed`; it moves to `allowed` or `restricted` only when a source's terms
+  have been reviewed (`ShadowRecorder.set_terms_status(source, status)`);
+- never exposed through an API;
+- never sent to a hosted service.
+
+## What H0 does not do
+
+- No nightly scheduling: nothing runs the drills, mutation checks or gate report on a timer.
+- No automatic halt on a gate failure: the gate runner only reports.
+- S9 (a fake headline injected into the news path) is pending until the Phase 3 triage path exists.
+- No staging environment.
+- No statistics kit (H1) and no LLM eval kit (H2).
+
+Known deferred minors that matter:
+
+- Prompt files hash differently when a checkout turns LF into CRLF (git `autocrlf` on this Windows machine),
+  so the manifest hash and `gates_hash` can differ across machines; fix before real use.
+- Gates with `min_n` 0 (`G-safety-invariants`, `G-data-freshness`, `G-live-paper-weeks`) can pass with
+  `n_effective` 0, for instance `drill_violations` 0 from zero drills: whatever produces the metric must report
+  a real count.
+- S7 covers only the replay half (a price available after the clock is invisible, and a window with no price
+  at or before its start is refused); the live half, where the running system flags stale data, is not covered.
+- The heartbeat covers only the feed pass: it proves the poller loop is alive, not that body fetches or
+  scoring succeeded.
