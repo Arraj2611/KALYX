@@ -1,5 +1,6 @@
 """Regressions from the Phase 0 whole-branch review: each test pins one way money could have gone wrong."""
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -78,6 +79,27 @@ async def test_flatten_without_a_price_fills_nothing_at_zero_and_reports_what_is
     assert closed == 0 and world.pod.last_flatten_remaining == ["NIFTY"]
     assert len(await positions(world)) == 1
     assert world.rows(action="executed", signal="EXIT") == []
+
+
+@pytest.mark.asyncio
+async def test_the_debate_judge_cannot_veto_an_exit(world):
+    pod = world.build(agents={"debate": {"enabled": True}})
+    for side in ("bullish", "bearish"):
+        world.ollama.responses[side] = json.dumps({"argument": f"{side} case", "conviction": 0.5})
+    world.ollama.responses["judge"] = json.dumps(
+        {"proceed": True, "adjusted_confidence": 0.8, "reasoning": "fine", "stronger_argument": "A"}
+    )
+    await pod.run_cycle()  # opens the position; the judge approves the entry
+    assert len(await positions(world)) == 1
+    world.ollama.responses["analyst"] = signal("EXIT", confidence=0.9, stoploss=None, target=None)
+    world.ollama.responses["judge"] = json.dumps(
+        {"proceed": False, "adjusted_confidence": 0.1, "reasoning": "hold on", "stronger_argument": "A"}
+    )
+
+    await pod.run_cycle()
+
+    assert await positions(world) == []  # the judge said no, the exit went through anyway
+    assert world.rows(skip_reason="judge_rejected") == []
 
 
 @pytest.mark.drill("S8")
