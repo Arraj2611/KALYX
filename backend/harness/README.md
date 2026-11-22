@@ -2,7 +2,8 @@
 
 The evaluation harness for KALYX (spec: `docs/superpowers/specs/2026-11-05-kalyx-harness-and-evals-design.md`).
 This is level H0: the spine that lets a run be replayed exactly, the safety drills and mutation checks that
-prove the safety tests can fail, and a gate runner that reports. Run everything from `backend/`.
+prove the safety tests can fail, and a gate runner that reports. Run everything from `backend/`. The code
+examples below are call sketches: names such as `now`, `t0`, `path` and `prompts` are assumed to be defined.
 
 ## Rules
 
@@ -45,14 +46,18 @@ returns the recorded answer for that exact model, tier, system prompt and prompt
 **`replay`**: runs a window of recorded prices through a real `AgentPod` on a controlled clock and returns a
 `RunRecord` (decisions, final positions, realised PnL, config hash) with no database ids, order ids or
 timestamps, so two replays of the same inputs have the same `digest()`. The spec carries a `data_class`
-(`forward` or `plumbing_only`). It raises `ReplayDataError` for a window it cannot honestly replay and
-`ReplayRunError` when the pod reports errors. Example:
+(`forward` or `plumbing_only`). It raises `ReplayDataError` for a window it cannot honestly replay (including
+debate enabled without `anonymize: false`, because the judge prompt is shuffled at random, and a router whose
+`quick_model` / `deep_model` differ from the pod config's, because the ledger would record a model the run did
+not use) and `ReplayRunError` when the pod reports errors. The `ledger` argument is optional only until the
+first scorer exists: the H1 scorer must pass a ledger so every scored run is counted as a trial (mandatory
+registration is deferred to H1). Example:
 `record = await replay(plumbing_day(), CassetteRouter(Cassette(path), "cassette", quick_model="m", deep_model="m"), prompts_dir=prompts)`;
 the exit test `python -m pytest tests/harness/test_replay.py -q -k identically` records the plumbing day once
 and shows the first record, a second replay and a third replay have the same digest.
 
 **`fixtures`**: canned inputs for the runner. `plumbing_day()` is Wednesday 2026-11-04, 09:30 to 10:45 IST in
-15-minute steps, NIFTY only, a price held at 100 then dropped through a stop at 89; the prices are invented
+15-minute steps, NIFTY only, a price held at 100 then dropped to 89, through a stop at 90; the prices are invented
 and the spec is `plumbing_only`, so it tests wiring and says nothing about any strategy. Example:
 `write_stub_prompts(tmp_path / "prompts")` writes one stub prompt per agent and returns the directory to pass
 as `prompts_dir`.
@@ -93,10 +98,14 @@ All from `backend/` unless noted.
 | What | Command |
 | --- | --- |
 | Safety drills (S1 to S12; S9 pending) | `python -m harness.drills` |
-| Mutation checks (slow; six mutants) | `KALYX_RUN_SLOW=1 python -m harness.mutation` |
+| Mutation checks (slow; six mutants) | `python -m harness.mutation` |
 | Gate report | `python -m harness.gates --metrics metrics.json` |
 | Collector heartbeat | from `backend/spike`: `.venv/Scripts/python -m laya_shadow.heartbeat --max-age-seconds 2700` |
 | Harness tests | `ZERODHA_API_KEY=x ZERODHA_API_SECRET=y python -m pytest tests/harness -q` |
+
+`KALYX_RUN_SLOW=1` only matters for the slow pytest test of the mutation checks (`tests/harness/test_mutation_full.py`);
+the mutation CLI never reads it. The `ZERODHA_API_KEY` and `ZERODHA_API_SECRET` variables are only needed for a bare
+pytest run (the drill and mutation runners set placeholder values for their child processes).
 
 Drills exit 1 on any failed drill or any drill with no test, and 0 otherwise (pending is not a failure).
 Mutation exits 1 if any mutant survives or errors. The gate report exits 0 whatever the verdicts are and 2
@@ -119,6 +128,12 @@ The collector keeps the full text of fetched articles and filings in the `story_
 
 ## What H0 does not do
 
+- Live price and model recording is NOT wired into the paper pod. `RecordingPriceSource` and a live-mode
+  `CassetteRouter` exist, but nothing in `backend/app` uses them, so the exit criterion "one recorded day" is
+  met only for the synthetic plumbing day, and forward data is not accumulating except article text (the
+  collector's `story_text`). Wiring recording into the pod is the owner's call.
+- Registering runs with the trial ledger is optional: mandatory registration is deferred to H1 (the scorer).
+- The gate report does not yet carry the manifest hash, the run ids or the commit hash.
 - No nightly scheduling: nothing runs the drills, mutation checks or gate report on a timer.
 - No automatic halt on a gate failure: the gate runner only reports.
 - S9 (a fake headline injected into the news path) is pending until the Phase 3 triage path exists.
@@ -127,8 +142,8 @@ The collector keeps the full text of fetched articles and filings in the `story_
 
 Known deferred minors that matter:
 
-- Prompt files hash differently when a checkout turns LF into CRLF (git `autocrlf` on this Windows machine),
-  so the manifest hash and `gates_hash` can differ across machines; fix before real use.
+- The manifest hashes prompt files with CRLF read as LF, but `gates_hash` is the sha256 of the raw bytes of
+  `gates.yaml`, so it still differs between a CRLF and an LF checkout.
 - Gates with `min_n` 0 (`G-safety-invariants`, `G-data-freshness`, `G-live-paper-weeks`) can pass with
   `n_effective` 0, for instance `drill_violations` 0 from zero drills: whatever produces the metric must report
   a real count.
