@@ -99,6 +99,7 @@ async def test_the_debate_judge_cannot_veto_an_exit(world):
     await pod.run_cycle()
 
     assert await positions(world) == []  # the judge said no, the exit went through anyway
+    assert len(world.rows(action="executed", signal="EXIT")) == 1
     assert world.rows(skip_reason="judge_rejected") == []
 
 

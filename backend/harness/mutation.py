@@ -65,8 +65,8 @@ def _apply(mutant: Mutant, workdir: Path) -> None:
     path.write_bytes(mutated.encode("utf-8"))
 
 
-def _pytest(nodes: Sequence[str], cwd: Path, timeout: float) -> tuple[int | None, tuple[str, ...]]:
-    """Run the nodes in cwd. Returns (exit code, failed node ids); the exit code is None on a timeout."""
+def _pytest(nodes: Sequence[str], cwd: Path, timeout: float) -> tuple[int | None, tuple[str, ...], tuple[str, ...]]:
+    """Run the nodes in cwd. Returns (exit code, FAILED node ids, ERROR node ids); the exit code is None on a timeout."""
     env = dict(os.environ)
     env.setdefault("ZERODHA_API_KEY", "x")
     env.setdefault("ZERODHA_API_SECRET", "y")
@@ -75,15 +75,18 @@ def _pytest(nodes: Sequence[str], cwd: Path, timeout: float) -> tuple[int | None
     # coverage, so autoload is off; the one plugin the async tests need is named explicitly.
     env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
     plugins = ["-p", "pytest_asyncio.plugin"] if importlib.util.find_spec("pytest_asyncio") else []
-    command = [sys.executable, "-m", "pytest", *nodes, "-q", "-x", "-p", "no:cacheprovider", "-rf", *plugins]
+    command = [sys.executable, "-m", "pytest", *nodes, "-q", "-x", "-p", "no:cacheprovider", "-rfE", *plugins]
     try:
         done = subprocess.run(command, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
-        return None, ()
-    failed = tuple(
-        line[len("FAILED "):].split(" - ")[0].strip() for line in done.stdout.splitlines() if line.startswith("FAILED ")
-    )
-    return done.returncode, failed
+        return None, (), ()
+
+    def names(prefix: str) -> tuple[str, ...]:
+        return tuple(
+            line[len(prefix):].split(" - ")[0].strip() for line in done.stdout.splitlines() if line.startswith(prefix)
+        )
+
+    return done.returncode, names("FAILED "), names("ERROR ")
 
 
 def run_mutant(mutant: Mutant, backend_dir: Path, workdir: Path, timeout: float = DEFAULT_TIMEOUT) -> MutantResult:
@@ -91,21 +94,30 @@ def run_mutant(mutant: Mutant, backend_dir: Path, workdir: Path, timeout: float 
     try:
         _copy_backend(Path(backend_dir), workdir)
         _apply(mutant, workdir)
-        code, failed = _pytest(mutant.must_fail, workdir, timeout)
+        code, failed, errored = _pytest(mutant.must_fail, workdir, timeout)
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
     if code is None:
         return MutantResult(mutant.id, False, (), "timeout")
     if code not in (0, 1):  # 2+ is a collection or usage error: the mutant broke the import, not the behaviour
         return MutantResult(mutant.id, False, failed, f"pytest exited {code}")
+    if code == 1 and not any(_names_a_node(f, mutant.must_fail) for f in failed):
+        # Exit 1 is also what a fixture error in setup or teardown gives: the safety assertion never ran.
+        detail = f"; ERROR in {', '.join(errored)}" if errored else ""
+        return MutantResult(mutant.id, False, failed, f"exit 1 but no must_fail test FAILED{detail}; expected {', '.join(mutant.must_fail)}")
     return MutantResult(mutant.id, code == 0, failed, None)
+
+
+def _names_a_node(failed: str, must_fail: Sequence[str]) -> bool:
+    """True when a FAILED id is one of the must_fail nodes (or a parametrised case of one)."""
+    return any(failed == node or failed.startswith(node + "[") for node in must_fail)
 
 
 def _baseline_passes(mutants: Sequence[Mutant], backend_dir: Path, workdir: Path, timeout: float) -> bool:
     nodes = tuple(dict.fromkeys(node for m in mutants for node in m.must_fail))
     try:
         _copy_backend(backend_dir, workdir)
-        code, _ = _pytest(nodes, workdir, timeout)
+        code, _, _ = _pytest(nodes, workdir, timeout)
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
     return code == 0

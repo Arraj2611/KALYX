@@ -100,3 +100,31 @@ def test_run_all_returns_one_result_per_mutant(backend, tmp_path):
     results = run_all(backend, [mutant(id="K"), mutant(id="S", new="b + a")], tmp_root=tmp_path / "roots")
 
     assert [(r.mutant_id, r.survived) for r in results] == [("K", False), ("S", True)]
+
+
+FIXTURE_CONFTEST = "import pytest\nfrom app.calc import base\n\n\n@pytest.fixture\ndef value():\n    return base()\n"
+FIXTURE_TEST = "def test_uses_the_fixture(value):\n    assert value == 5\n"
+
+
+def test_a_mutant_that_breaks_a_fixture_is_an_error_not_a_kill(backend, tmp_path):
+    (backend / "app" / "calc.py").write_bytes(b"def base():\n    return 5\n")
+    (backend / "tests" / "conftest.py").write_text(FIXTURE_CONFTEST)
+    (backend / "tests" / "test_fixture.py").write_text(FIXTURE_TEST)
+    node = "tests/test_fixture.py::test_uses_the_fixture"
+
+    result = run_mutant(
+        Mutant("probe", "app/calc.py", "return 5", "raise RuntimeError('broken')", (node,)), backend, tmp_path / "work"
+    )
+
+    assert result.survived is False and result.failed_tests == ()  # the test never ran, it errored in setup
+    assert result.error and "no must_fail test FAILED" in result.error and node in result.error
+
+
+def test_a_kill_must_come_from_a_named_must_fail_test(backend, tmp_path):
+    (backend / "tests" / "test_other.py").write_text("def test_other():\n    assert False\n")
+    named = "tests/test_calc.py::test_add"
+
+    result = run_mutant(mutant(new="b + a", must_fail=(named, "tests/test_other.py::test_other")), backend, tmp_path / "work")
+
+    assert result.failed_tests == ("tests/test_other.py::test_other",) and result.error is None
+    assert result.survived is False  # test_other is itself a must_fail node and failed: a genuine kill

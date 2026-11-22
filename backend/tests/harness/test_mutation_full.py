@@ -15,3 +15,5 @@ def test_every_mutant_is_killed():
     results = run_all(BACKEND_DIR)
 
     assert [(r.mutant_id, r.survived, r.error) for r in results] == [(m.id, False, None) for m in MUTANTS]
+    for mutant, result in zip(MUTANTS, results):  # killed by a named test failing, not by a setup error
+        assert set(result.failed_tests) & set(mutant.must_fail), mutant.id
