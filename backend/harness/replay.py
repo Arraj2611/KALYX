@@ -1,0 +1,242 @@
+"""Replay a window of recorded prices through a real AgentPod on a controlled clock.
+
+The pod only ever sees prices the clock has reached (they come out of an in-memory event store through
+``price_source_from_store``), and its model calls go through the router given, normally a cassette router.
+The result is a ``RunRecord`` that holds only what the pod decided and did, with no database ids, broker order
+ids or timestamps, so two replays of the same inputs have the same ``digest()``.
+"""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import os
+import tempfile
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Iterator, Literal
+
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+import app.data.models  # noqa: F401  (registers the tables DecisionLog points at)
+from app.agents.pod import AgentPod
+from app.brokers.paper.adapter import PaperAdapter
+from app.data.database import Base
+from app.decisions.models import DecisionLog
+from app.markets.calendar import MarketCalendar
+from harness.cassette import MissingCassetteEntry
+from harness.clock import ControlledClock
+from harness.recording import PRICE_TICK, price_source_from_store
+from harness.store import EventStore, make_session_factory
+
+DataClass = Literal["forward", "plumbing_only"]
+
+
+class ReplayDataError(ValueError):
+    """The replay spec cannot produce an honest run (bad window, bad step, or no price to start from)."""
+
+
+@dataclass(frozen=True)
+class PricePoint:
+    time: datetime
+    price: float
+
+
+@dataclass(frozen=True)
+class ReplaySpec:
+    name: str
+    account_name: str
+    symbols: tuple[str, ...]
+    start: datetime
+    end: datetime
+    step: timedelta
+    prices: dict[str, tuple[PricePoint, ...]]
+    pod_config: dict
+    data_class: DataClass
+
+
+def _canonical(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+
+def _sha256(value: Any) -> str:
+    return hashlib.sha256(_canonical(value).encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True)
+class RunRecord:
+    spec_name: str
+    config_hash: str
+    data_class: str
+    decisions: tuple[dict, ...]
+    final_positions: tuple[dict, ...]
+    realised_pnl: float
+
+    def digest(self) -> str:
+        return _sha256(asdict(self))
+
+
+def _validate(spec: ReplaySpec) -> None:
+    if spec.start >= spec.end:
+        raise ReplayDataError(f"{spec.name}: start {spec.start} is not before end {spec.end}")
+    if spec.step <= timedelta(0):
+        raise ReplayDataError(f"{spec.name}: step must be positive, got {spec.step}")
+    for symbol in spec.symbols:
+        if not any(point.time <= spec.start for point in spec.prices.get(symbol, ())):
+            raise ReplayDataError(f"{spec.name}: {symbol} has no price point at or before {spec.start}")
+
+
+def _price_store(spec: ReplaySpec) -> EventStore:
+    store = EventStore(make_session_factory())
+    for symbol in spec.symbols:
+        for point in spec.prices.get(symbol, ()):
+            moment = point.time.astimezone(timezone.utc)
+            store.add(
+                PRICE_TICK,
+                f"{symbol}|{moment.isoformat()}",
+                event_time=moment,
+                available_time=moment,
+                payload={"symbol": symbol, "price": float(point.price)},
+                source="replay",
+            )
+    return store
+
+
+class _MissTripwire:
+    """Passes calls to the router and remembers a missing cassette entry.
+
+    The pod catches per-symbol errors and carries on, which would let a replay with a changed prompt finish
+    as if nothing was wrong. The runner re-raises the first miss instead.
+    """
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+        self.miss: MissingCassetteEntry | None = None
+
+    def register_model(self, name: str, model: str) -> None:
+        self._inner.register_model(name, model)
+
+    async def generate(self, prompt: str, system_prompt: str = "", tier: str = "quick") -> str:
+        try:
+            return await self._inner.generate(prompt, system_prompt, tier)
+        except MissingCassetteEntry as exc:
+            self.miss = self.miss or exc
+            raise
+
+    async def generate_with_model(self, prompt: str, system_prompt: str, model_name: str) -> str:
+        try:
+            return await self._inner.generate_with_model(prompt, system_prompt, model_name)
+        except MissingCassetteEntry as exc:
+            self.miss = self.miss or exc
+            raise
+
+    async def aclose(self) -> None:
+        await self._inner.aclose()
+
+    def raise_if_missed(self) -> None:
+        if self.miss is not None:
+            raise self.miss
+
+
+@contextmanager
+def _scratch_cwd() -> Iterator[Path]:
+    """DecisionLogger writes its log files relative to the working directory: point that at a throwaway dir."""
+    previous = os.getcwd()
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as scratch:
+        os.chdir(scratch)
+        try:
+            yield Path(scratch)
+        finally:
+            os.chdir(previous)
+
+
+def _pod_config(spec: ReplaySpec, prompts_dir: Path) -> dict:
+    config = copy.deepcopy(spec.pod_config)
+    agents = config.setdefault("agents", {})
+    agents["watched_symbols"] = list(spec.symbols)
+    agents["prompts_dir"] = str(prompts_dir)
+    return config
+
+
+def _decision_rows(session: Any) -> tuple[list[dict], float]:
+    rows = session.query(DecisionLog).order_by(DecisionLog.id).all()
+    decisions = [
+        {
+            "symbol": row.symbol,
+            "signal": row.signal,
+            "action": row.action,
+            "skip_reason": row.skip_reason,
+            "exit_reason": (row.market_state or {}).get("exit_reason"),
+            "confidence": row.confidence,
+        }
+        for row in rows
+    ]
+    pnl = sum(
+        row.outcome_actual
+        for row in rows
+        if row.action == "executed" and row.signal in ("BUY", "SELL") and row.outcome_actual is not None
+    )
+    return decisions, round(float(pnl), 6)
+
+
+async def replay(spec: ReplaySpec, router: Any, *, prompts_dir: Path, ledger: Any = None) -> RunRecord:
+    _validate(spec)
+    prompts_dir = Path(prompts_dir).resolve()  # resolved before the working directory moves
+    store = _price_store(spec)
+    clock = ControlledClock(spec.start)
+    config = _pod_config(spec, prompts_dir)
+    paper = config.get("paper", {})
+
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    Base.metadata.create_all(engine)
+    session = sessionmaker(bind=engine)()
+    tripwire = _MissTripwire(router)
+    try:
+        adapter = PaperAdapter(
+            {"initial_capital": paper.get("initial_capital", 1_000_000), "slippage_pct": paper.get("slippage_pct", 0)},
+            price_source=price_source_from_store(store, clock),
+        )
+        pod = AgentPod(
+            account_name=spec.account_name,
+            adapter=adapter,
+            config=config,
+            db=session,
+            clock=clock,
+            calendar=MarketCalendar(),
+            llm_router=tripwire,
+        )
+        with _scratch_cwd():
+            moment = spec.start
+            while moment < spec.end:
+                clock.set(moment)
+                await pod._monitor_tick()
+                await pod.run_cycle()
+                tripwire.raise_if_missed()
+                moment += spec.step
+            decisions, realised = _decision_rows(session)
+        positions = await adapter.get_positions()
+    finally:
+        session.close()
+        engine.dispose()
+
+    final_positions = tuple(
+        {"symbol": p.symbol, "quantity": p.quantity, "average_price": p.average_price}
+        for p in sorted(positions, key=lambda p: p.symbol)
+        if p.quantity != 0
+    )
+    record = RunRecord(
+        spec_name=spec.name,
+        config_hash=_sha256(spec.pod_config),
+        data_class=spec.data_class,
+        decisions=tuple(decisions),
+        final_positions=final_positions,
+        realised_pnl=realised,
+    )
+    if ledger is not None:
+        ledger.register(record, level="L3", label=spec.name)
+    return record

@@ -1,0 +1,213 @@
+"""Replay runner: a day of price points plus recorded model outputs gives the same run record every time."""
+
+import json
+from dataclasses import replace
+from datetime import timedelta, timezone
+
+import pytest
+
+import harness.replay as replay_module
+from harness.cassette import Cassette, CassetteRouter, MissingCassetteEntry
+from harness.clock import ControlledClock
+from harness.fixtures import plumbing_day, write_stub_prompts
+from harness.replay import PricePoint, ReplayDataError, RunRecord, replay
+
+REFLECTION = json.dumps(
+    {"reflection": "Breakout failed.", "learning": "Cut failed breakouts fast.", "tags": ["breakout"], "pattern": "failed_breakout"}
+)
+
+
+def signal(kind, confidence=0.8, stoploss=90.0, target=120.0):
+    return json.dumps(
+        {"signal": kind, "confidence": confidence, "reasoning": f"{kind} setup", "entry_price": 99.5, "stoploss": stoploss, "target": target}
+    )
+
+
+class ScriptedAnalyst:
+    """Stands in for LLMRouter: BUY on the first analyst call, HOLD afterwards; a fixed reflection for the memory agent."""
+
+    def __init__(self):
+        self.analyst_calls = 0
+
+    def register_model(self, name, model):
+        pass
+
+    async def generate(self, prompt, system_prompt="", tier="quick"):
+        if "memory agent" in system_prompt:
+            return REFLECTION
+        self.analyst_calls += 1
+        if self.analyst_calls == 1:
+            return signal("BUY")
+        return signal("HOLD", confidence=0.5, stoploss=None, target=None)
+
+    async def generate_with_model(self, prompt, system_prompt, model_name):
+        raise AssertionError("debate is off in the plumbing day")
+
+    async def aclose(self):
+        pass
+
+
+def cassette_router(path, mode, inner=None):
+    return CassetteRouter(Cassette(path), mode, quick_model="m", deep_model="m", inner=inner)
+
+
+@pytest.fixture
+def prompts(tmp_path):
+    return write_stub_prompts(tmp_path / "prompts")
+
+
+@pytest.fixture
+def recorded(tmp_path, prompts):
+    """The plumbing day recorded once through the scripted analyst."""
+    path = tmp_path / "day.cassette.jsonl"
+
+    async def go():
+        return await replay(plumbing_day(), cassette_router(path, "live", ScriptedAnalyst()), prompts_dir=prompts)
+
+    return path, go
+
+
+@pytest.mark.asyncio
+async def test_plumbing_day_replays_identically_twice_from_cassettes(recorded, prompts):
+    path, record_once = recorded
+    first = await record_once()
+
+    second = await replay(plumbing_day(), cassette_router(path, "cassette"), prompts_dir=prompts)
+    third = await replay(plumbing_day(), cassette_router(path, "cassette"), prompts_dir=prompts)
+
+    assert second.digest() == third.digest() == first.digest()
+    assert second == third == first
+
+
+@pytest.mark.asyncio
+async def test_plumbing_day_enters_once_and_stops_out(recorded):
+    _, record_once = recorded
+
+    record = await record_once()
+
+    executed = [d for d in record.decisions if d["action"] == "executed"]
+    assert [(d["signal"], d["exit_reason"]) for d in executed] == [("BUY", None), ("EXIT", "stop_loss")]
+    assert record.final_positions == ()
+    assert record.realised_pnl < 0
+    assert record.data_class == "plumbing_only"
+
+
+@pytest.mark.asyncio
+async def test_replay_in_cassette_mode_fails_when_a_prompt_changed(recorded, tmp_path):
+    path, record_once = recorded
+    await record_once()
+    changed = write_stub_prompts(tmp_path / "changed", text="You are the {name} agent, now with new instructions.")
+
+    with pytest.raises(MissingCassetteEntry):
+        await replay(plumbing_day(), cassette_router(path, "cassette"), prompts_dir=changed)
+
+
+@pytest.mark.asyncio
+async def test_replay_refuses_bad_specs(tmp_path, prompts):
+    spec = plumbing_day()
+    router = cassette_router(tmp_path / "unused.jsonl", "cassette")
+
+    with pytest.raises(ReplayDataError):
+        await replay(replace(spec, start=spec.end, end=spec.start), router, prompts_dir=prompts)
+    with pytest.raises(ReplayDataError):
+        await replay(replace(spec, end=spec.start), router, prompts_dir=prompts)
+    with pytest.raises(ReplayDataError):
+        await replay(replace(spec, step=timedelta(0)), router, prompts_dir=prompts)
+    with pytest.raises(ReplayDataError):
+        await replay(replace(spec, step=timedelta(minutes=-1)), router, prompts_dir=prompts)
+    late_only = {"NIFTY": tuple(p for p in spec.prices["NIFTY"] if p.time > spec.start)}
+    with pytest.raises(ReplayDataError):
+        await replay(replace(spec, prices=late_only), router, prompts_dir=prompts)
+    with pytest.raises(ReplayDataError):
+        await replay(replace(spec, symbols=("NIFTY", "RELIANCE")), router, prompts_dir=prompts)
+
+
+@pytest.mark.asyncio
+async def test_replay_never_reads_prices_after_the_clock(tmp_path, prompts, monkeypatch):
+    spec = plumbing_day()
+    future = PricePoint(spec.start + timedelta(minutes=20), 1.0)  # a crash that only exists after the 04:15 step
+    spec = replace(spec, prices={"NIFTY": tuple(sorted(spec.prices["NIFTY"] + (future,), key=lambda p: p.time))})
+    clocks, seen = [], []
+
+    class SpyClock(ControlledClock):
+        def __init__(self, start):
+            super().__init__(start)
+            clocks.append(self)
+
+    class SpyAdapter(replay_module.PaperAdapter):
+        def __init__(self, config=None, price_source=None):
+            async def spy(symbols):
+                prices = await price_source(symbols)
+                seen.append((clocks[0](), dict(prices)))
+                return prices
+
+            super().__init__(config, price_source=spy)
+
+    monkeypatch.setattr(replay_module, "ControlledClock", SpyClock)
+    monkeypatch.setattr(replay_module, "PaperAdapter", SpyAdapter)
+
+    await replay(spec, cassette_router(tmp_path / "c.jsonl", "live", ScriptedAnalyst()), prompts_dir=prompts)
+
+    assert seen
+    points = spec.prices["NIFTY"]
+    for moment, prices in seen:
+        visible = [p for p in points if p.time <= moment]
+        assert prices["NIFTY"] == visible[-1].price, f"at {moment} the pod saw a price from the future"
+    assert any(m < future.time for m, _ in seen) and any(m >= future.time for m, _ in seen)
+
+
+@pytest.mark.asyncio
+async def test_run_record_excludes_ids_and_timestamps(recorded):
+    _, record_once = recorded
+
+    record = await record_once()
+
+    keys = {"symbol", "signal", "action", "skip_reason", "exit_reason", "confidence"}
+    assert record.decisions and all(set(row) == keys for row in record.decisions)
+    blob = json.dumps(record.__dict__, default=str)
+    assert "PAPER-" not in blob and "2026-" not in blob
+    assert len(record.digest()) == 64
+
+
+@pytest.mark.asyncio
+async def test_digest_differs_when_the_run_differs(recorded, prompts):
+    path, record_once = recorded
+    first = await record_once()
+
+    other = replace(plumbing_day(), pod_config={**plumbing_day().pod_config, "note": "changed"})
+    second = await replay(other, cassette_router(path, "cassette"), prompts_dir=prompts)
+
+    assert first.config_hash != second.config_hash and first.digest() != second.digest()
+
+
+@pytest.mark.asyncio
+async def test_replay_registers_the_run_with_a_ledger(recorded, prompts):
+    path, record_once = recorded
+    await record_once()
+
+    class FakeLedger:
+        def __init__(self):
+            self.calls = []
+
+        def register(self, record, *, level, label):
+            self.calls.append((record, level, label))
+
+    ledger = FakeLedger()
+    record = await replay(plumbing_day(), cassette_router(path, "cassette"), prompts_dir=prompts, ledger=ledger)
+
+    assert isinstance(record, RunRecord)
+    assert ledger.calls == [(record, "L3", plumbing_day().name)]
+
+
+def test_plumbing_day_is_a_weekday_session_in_ist():
+    from app.markets.calendar import MarketCalendar
+
+    spec = plumbing_day()
+    ist = timezone(timedelta(hours=5, minutes=30))
+    calendar = MarketCalendar()
+    assert spec.symbols == ("NIFTY",) and spec.data_class == "plumbing_only"
+    assert spec.start.astimezone(ist).weekday() < 5 and spec.start.year >= 2026
+    moment = spec.start
+    while moment < spec.end:
+        assert calendar.is_open("NSE", moment), f"{moment} is outside NSE hours"
+        moment += spec.step
