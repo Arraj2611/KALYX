@@ -280,3 +280,48 @@ async def test_exit_row_is_stamped_with_the_controlled_clock_not_the_wall(record
     (row_time, context_time), = stored
     assert datetime.fromisoformat(context_time) == stop_step
     assert row_time.replace(tzinfo=timezone.utc) == stop_step
+
+
+def _with_debate(spec, **debate):
+    config = {**spec.pod_config, "agents": {**spec.pod_config["agents"], "debate": {"enabled": True, **debate}}}
+    return replace(spec, pod_config=config)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("debate", [{}, {"anonymize": True}])
+async def test_replay_refuses_debate_that_shuffles_its_arguments(tmp_path, prompts, debate):
+    # debate.py calls random.shuffle when anonymize is true (the default), so judge prompts differ run to run.
+    router = cassette_router(tmp_path / "unused.jsonl", "cassette")
+
+    with pytest.raises(ReplayDataError, match="anonymize"):
+        await replay(_with_debate(plumbing_day(), **debate), router, prompts_dir=prompts)
+
+
+@pytest.mark.asyncio
+async def test_replay_allows_debate_with_anonymize_explicitly_off(tmp_path, prompts):
+    router = cassette_router(tmp_path / "unused.jsonl", "cassette")
+
+    # Passes validation (the cassette is empty, so the run then stops on the first missing answer).
+    with pytest.raises(MissingCassetteEntry):
+        await replay(_with_debate(plumbing_day(), anonymize=False), router, prompts_dir=prompts)
+
+
+@pytest.mark.asyncio
+async def test_replay_refuses_a_router_whose_models_differ_from_the_config(tmp_path, prompts):
+    router = CassetteRouter(Cassette(tmp_path / "unused.jsonl"), "cassette", quick_model="other", deep_model="m")
+
+    with pytest.raises(ReplayDataError, match="other"):
+        await replay(plumbing_day(), router, prompts_dir=prompts)
+    router = CassetteRouter(Cassette(tmp_path / "unused.jsonl"), "cassette", quick_model="m", deep_model="x")
+    with pytest.raises(ReplayDataError, match="deep_model"):
+        await replay(plumbing_day(), router, prompts_dir=prompts)
+
+
+@pytest.mark.asyncio
+async def test_replay_accepts_a_router_whose_models_match_the_config(recorded, prompts):
+    path, record_once = recorded
+    await record_once()
+    router = cassette_router(path, "cassette")
+
+    assert (router.quick_model, router.deep_model) == ("m", "m")
+    assert isinstance(await replay(plumbing_day(), router, prompts_dir=prompts), RunRecord)

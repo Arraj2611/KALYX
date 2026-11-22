@@ -110,6 +110,14 @@ class CassetteRouter:
         self._inner = inner
         self._named_models: dict[str, str] = {}
 
+    @property
+    def quick_model(self) -> str:
+        return self._quick_model
+
+    @property
+    def deep_model(self) -> str:
+        return self._deep_model
+
     def register_model(self, name: str, model: str) -> None:
         self._named_models[name] = model
         if self._inner is not None:

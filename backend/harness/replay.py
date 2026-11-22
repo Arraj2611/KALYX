@@ -87,6 +87,14 @@ class RunRecord:
 
 
 def _validate(spec: ReplaySpec) -> None:
+    debate = spec.pod_config.get("agents", {}).get("debate", {})
+    if debate.get("enabled") and debate.get("anonymize") is not False:
+        # app/agents/debate.py random.shuffle()s the arguments when anonymize is true (its default), so the judge
+        # prompt differs run to run and a cassette replay would miss at random.
+        raise ReplayDataError(
+            f"{spec.name}: debate is enabled with anonymize not set to false; the judge prompt is shuffled at "
+            "random, so the replay cannot be deterministic (set agents.debate.anonymize: false)"
+        )
     if spec.start >= spec.end:
         raise ReplayDataError(f"{spec.name}: start {spec.start} is not before end {spec.end}")
     if spec.step <= timedelta(0):
@@ -197,12 +205,34 @@ def _decision_rows(session: Any) -> tuple[list[dict], float]:
     return decisions, round(float(pnl), 6)
 
 
+def _check_router_models(spec: ReplaySpec, router: Any, config: dict) -> None:
+    """The ledger records the config's model ids; the answers come from the router's: they must be the same."""
+    llm = config.get("agents", {}).get("llm", {})
+    for attribute, key in (("quick_model", "quick_model"), ("deep_model", "deep_model")):
+        if not hasattr(router, attribute):
+            continue  # a router double without the attribute cannot be checked
+        actual, configured = getattr(router, attribute), llm.get(key, "")
+        if actual != configured:
+            raise ReplayDataError(
+                f"{spec.name}: the router's {attribute} is {actual!r} but the pod config's {key} is "
+                f"{configured!r}; the ledger would record a model the run did not use"
+            )
+
+
 async def replay(spec: ReplaySpec, router: Any, *, prompts_dir: Path, ledger: Any = None) -> RunRecord:
+    """Replay ``spec`` through a real pod and return what it decided.
+
+    ``ledger`` is optional only until the first scorer exists: the H1 scorer must pass a ledger so every scored run
+    counts as a trial (mandatory registration is deferred to H1 and the signature stays as it is).
+    Debate must be off, or on with ``anonymize: false`` (the shuffle is random), and a router that exposes
+    ``quick_model`` / ``deep_model`` must match the pod config's, or ``ReplayDataError`` is raised.
+    """
     _validate(spec)
     prompts_dir = Path(prompts_dir).resolve()  # resolved before the working directory moves
     store = _price_store(spec)
     clock = ControlledClock(spec.start)
     config = _pod_config(spec, prompts_dir)
+    _check_router_models(spec, router, config)
     paper = config.get("paper", {})
 
     engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
