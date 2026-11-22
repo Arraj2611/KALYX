@@ -17,6 +17,9 @@ REPLAYED = [
     "app/agents/base.py",
     "app/agents/debate.py",
     "app/agents/memory.py",
+    "app/agents/strategist.py",
+    "app/agents/streams.py",
+    "app/agents/llm_router.py",
     "app/decisions/logger.py",
     "app/markets/calendar.py",
     "app/control/killswitch.py",
@@ -79,3 +82,30 @@ def test_the_scan_catches_each_forbidden_call(tmp_path):
     assert [c for _, _, c in wall_clock_calls(source)] == [
         "datetime.now", "datetime.utcnow", "time.time", "date.today",
     ]
+
+
+def _harness_imports(path: Path) -> list[int]:
+    """Line numbers of imports of the harness package in a module."""
+    lines = []
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+        if isinstance(node, ast.Import):
+            lines += [node.lineno for alias in node.names if alias.name.split(".")[0] == "harness"]
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and (node.module or "").split(".")[0] == "harness":
+            lines.append(node.lineno)
+    return lines
+
+
+def test_production_code_never_imports_the_harness():
+    offenders = [
+        f"{path.relative_to(BACKEND).as_posix()}:{line}"
+        for path in sorted((BACKEND / "app").rglob("*.py"))
+        for line in _harness_imports(path)
+    ]
+    assert not offenders, "app imports the eval package:\n" + "\n".join(offenders)
+
+
+def test_the_import_scan_catches_both_import_forms(tmp_path):
+    source = tmp_path / "bad.py"
+    source.write_text("import harness.clock\nfrom harness.clock import Clock\nfrom app import harness_like\n")
+
+    assert _harness_imports(source) == [1, 2]

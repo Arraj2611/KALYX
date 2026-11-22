@@ -21,14 +21,15 @@ import json
 import logging
 import os
 from datetime import date, datetime, timezone
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from sqlalchemy.orm import Session
 
 from app.decisions.models import DecisionAction, DecisionLog
-from harness.clock import Clock
 
 logger = logging.getLogger(__name__)
+
+Clock = Callable[[], datetime]  # always timezone-aware UTC; production code does not import the eval package
 
 
 class DecisionLogger:
