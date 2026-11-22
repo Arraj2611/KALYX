@@ -135,23 +135,39 @@ async def test_replay_config_hash_is_the_manifest_hash_of_the_config_actually_us
     record_ = await replay(spec, CassetteRouter(Cassette(path), "live", quick_model="m", deep_model="m", inner=ScriptedAnalyst()), prompts_dir=prompts)
 
     used = replay_module._pod_config(spec, prompts.resolve())
+    hashed = {**used, "agents": {k: v for k, v in used["agents"].items() if k != "prompts_dir"}}
     expected = config_manifest(
-        pod_config=used, prompts_dir=prompts, model_ids=[used["agents"]["llm"]["quick_model"], used["agents"]["llm"]["deep_model"]]
+        pod_config=hashed, prompts_dir=prompts, model_ids=[used["agents"]["llm"]["quick_model"], used["agents"]["llm"]["deep_model"]]
     )
     assert record_.config_hash == expected.hash
     assert used["agents"]["watched_symbols"] == list(spec.symbols)
 
 
 @pytest.mark.asyncio
-async def test_editing_a_prompt_changes_the_replay_config_hash(tmp_path):
+async def test_editing_a_prompt_in_place_changes_the_replay_config_hash_and_digest(tmp_path):
     prompts = write_stub_prompts(tmp_path / "prompts")
+    live = lambda name: CassetteRouter(
+        Cassette(tmp_path / name), "live", quick_model="m", deep_model="m", inner=ScriptedAnalyst()
+    )
+    before = await replay(plumbing_day(), live("a.jsonl"), prompts_dir=prompts)
+
+    target = sorted(prompts.rglob("*.md"))[0]
+    target.write_text(target.read_text(encoding="utf-8") + "\nx", encoding="utf-8")
+    after = await replay(plumbing_day(), live("b.jsonl"), prompts_dir=prompts)
+
+    assert after.config_hash != before.config_hash and after.digest() != before.digest()
+
+
+@pytest.mark.asyncio
+async def test_identical_prompts_in_different_directories_give_the_same_hash_and_digest(tmp_path):
+    first_dir = write_stub_prompts(tmp_path / "one" / "prompts")
+    second_dir = write_stub_prompts(tmp_path / "two" / "elsewhere" / "prompts")
     path = tmp_path / "day.cassette.jsonl"
     live = CassetteRouter(Cassette(path), "live", quick_model="m", deep_model="m", inner=ScriptedAnalyst())
-    before = await replay(plumbing_day(), live, prompts_dir=prompts)
+    first = await replay(plumbing_day(), live, prompts_dir=first_dir)
 
-    changed = write_stub_prompts(tmp_path / "prompts2")
-    target = sorted(changed.rglob("*.md"))[0]
-    target.write_text(target.read_text(encoding="utf-8") + "\nx", encoding="utf-8")
-    live2 = CassetteRouter(Cassette(tmp_path / "b.jsonl"), "live", quick_model="m", deep_model="m", inner=ScriptedAnalyst())
-    after = await replay(plumbing_day(), live2, prompts_dir=changed)
-    assert after.config_hash != before.config_hash
+    replayed = CassetteRouter(Cassette(path), "cassette", quick_model="m", deep_model="m")
+    second = await replay(plumbing_day(), replayed, prompts_dir=second_dir)
+
+    assert second.config_hash == first.config_hash
+    assert second.digest() == first.digest()

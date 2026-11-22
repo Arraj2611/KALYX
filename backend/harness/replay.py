@@ -265,8 +265,12 @@ async def replay(spec: ReplaySpec, router: Any, *, prompts_dir: Path, ledger: An
         if p.quantity != 0
     )
     llm = config.get("agents", {}).get("llm", {})  # where the pod reads its model ids
+    # The prompt directory's location is not part of the run: its content is hashed by the manifest's prompts part,
+    # and a path in the hashed config would make the same run hash differently on another machine.
+    hashed_config = copy.deepcopy(config)
+    hashed_config["agents"].pop("prompts_dir", None)
     manifest = config_manifest(
-        pod_config=config, prompts_dir=prompts_dir, model_ids=[llm.get("quick_model", ""), llm.get("deep_model", "")]
+        pod_config=hashed_config, prompts_dir=prompts_dir, model_ids=[llm.get("quick_model", ""), llm.get("deep_model", "")]
     )
     record = RunRecord(
         spec_name=spec.name,
