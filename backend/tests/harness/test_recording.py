@@ -102,19 +102,22 @@ def test_import_shadow_db_maps_observed_at_to_available_time_and_is_repeatable(t
 
 
 def test_import_shadow_db_survives_a_concurrent_writer(tmp_path):
+    # In rollback-journal mode an EXCLUSIVE lock blocks readers, so the import must wait on the busy
+    # timeout. With no timeout it fails at once with "database is locked".
     path = tmp_path / "shadow.db"
     writer = _make_shadow(path)
     writer.isolation_level = None
-    writer.execute("BEGIN IMMEDIATE")
-    writer.execute("UPDATE shadow_inference SET source = 'rss2' WHERE id = 1")
+    writer.execute("BEGIN EXCLUSIVE")
     release = threading.Timer(1.0, lambda: writer.execute("COMMIT"))
     release.start()
     store = EventStore(make_session_factory())
     started = time.monotonic()
     try:
         result = import_shadow_db(f"sqlite:///{path}", store)
+        waited = time.monotonic() - started
     finally:
         release.join()
         writer.close()
     assert result == {"added": 2, "duplicates": 0}
-    assert time.monotonic() - started < 25
+    assert waited >= 0.9  # it really did have to wait for the writer
+    assert waited < 25
