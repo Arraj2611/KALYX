@@ -151,6 +151,8 @@ def load_gates(path: Path) -> tuple[list[Gate], str]:
         raise ValueError(f"{path}: not valid YAML: {exc}") from exc
     if not isinstance(document, dict) or not isinstance(document.get("gates"), list):
         raise ValueError(f"{path}: expected a mapping with a 'gates' list")
+    if not document["gates"]:
+        raise ValueError(f"{path}: no gates defined")
     gates: list[Gate] = []
     seen: set[str] = set()
     for index, entry in enumerate(document["gates"]):

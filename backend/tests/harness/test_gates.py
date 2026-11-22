@@ -204,12 +204,6 @@ def test_gates_hash_changes_when_the_yaml_bytes_change(tmp_path):
     assert first != second
 
 
-def test_empty_gates_list_loads(tmp_path):
-    gates, digest = load_gates(write(tmp_path, "gates: []\n"))
-    assert gates == []
-    assert len(digest) == 64
-
-
 @pytest.mark.parametrize("op", ["==", "!=", "=>", "gte", ""])
 def test_load_gates_rejects_unknown_op_naming_the_gate(tmp_path, op):
     with pytest.raises(ValueError, match="G-a"):
@@ -371,11 +365,10 @@ def test_cli_prints_one_line_per_gate_digest_and_hash_and_exits_zero_even_on_fai
     assert f"gates_hash: {gates_hash}" in out
 
 
-def test_cli_with_no_gates_prints_digest_and_exits_zero(tmp_path, capsys):
+def test_cli_exits_two_on_an_empty_gates_list(tmp_path, capsys):
     code = main(["--metrics", str(write_metrics(tmp_path, {})), "--gates", str(write(tmp_path, "gates: []\n"))])
-    out = capsys.readouterr().out
-    assert code == 0
-    assert "digest:" in out and "gates_hash:" in out
+    assert code == 2
+    assert "no gates defined" in capsys.readouterr().err
 
 
 def test_cli_defaults_to_the_shipped_gates(tmp_path, capsys):
@@ -470,3 +463,8 @@ def test_cli_exits_two_for_deeply_nested_json(tmp_path, capsys):
     assert main(["--metrics", str(path), "--gates", str(write(tmp_path, GOOD))]) == 2
     err = capsys.readouterr().err
     assert "Traceback" not in err and len(err.strip().splitlines()) == 1
+
+
+def test_load_gates_refuses_an_empty_gates_list(tmp_path):
+    with pytest.raises(ValueError, match="no gates defined"):
+        load_gates(write(tmp_path, "gates: []\n"))

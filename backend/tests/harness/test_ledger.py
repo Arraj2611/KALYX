@@ -171,3 +171,14 @@ async def test_identical_prompts_in_different_directories_give_the_same_hash_and
 
     assert second.config_hash == first.config_hash
     assert second.digest() == first.digest()
+
+
+def test_line_endings_do_not_change_the_prompts_part(tmp_path):
+    # A Windows checkout (CRLF) and a Linux deploy (LF) must give the same manifest.
+    text = "You are the analyst.\nBe careful.\n\nNever size up after a loss.\n"
+    lf, crlf = tmp_path / "lf", tmp_path / "crlf"
+    lf.mkdir(), crlf.mkdir()
+    (lf / "analyst.md").write_bytes(text.encode("utf-8"))
+    (crlf / "analyst.md").write_bytes(text.replace("\n", "\r\n").encode("utf-8"))
+
+    assert manifest(tmp_path, prompts_dir=lf).parts["prompts"] == manifest(tmp_path, prompts_dir=crlf).parts["prompts"]

@@ -37,13 +37,17 @@ def _sha256_text(text: str) -> str:
 
 
 def _hash_prompts(prompts_dir: Path) -> str:
-    """Hash every ``*.md`` under ``prompts_dir``: relative path (POSIX form) and bytes, in sorted path order."""
+    """Hash every ``*.md`` under ``prompts_dir``: relative path (POSIX form) and bytes, in sorted path order.
+
+    CRLF line endings are hashed as LF so a Windows checkout and a Linux deploy give the same manifest.
+    """
     root = Path(prompts_dir)
     digest = hashlib.sha256()
     for path in sorted(root.rglob("*.md"), key=lambda p: p.relative_to(root).as_posix()):
         name = path.relative_to(root).as_posix()
         digest.update(hashlib.sha256(name.encode("utf-8")).digest())
-        digest.update(hashlib.sha256(path.read_bytes()).digest())
+        content = path.read_bytes().replace(b"\r\n", b"\n")
+        digest.update(hashlib.sha256(content).digest())
     return digest.hexdigest()
 
 
