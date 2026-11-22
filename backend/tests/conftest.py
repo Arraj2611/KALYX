@@ -14,3 +14,7 @@ except ImportError:
     stub.KiteConnect = type("KiteConnect", (), {"__init__": lambda self, *a, **k: None})
     stub.KiteTicker = type("KiteTicker", (), {"__init__": lambda self, *a, **k: None})
     sys.modules["kiteconnect"] = stub
+
+
+def pytest_configure(config):
+    config.addinivalue_line("markers", "drill(id): safety drill id from harness.drills.DRILLS")

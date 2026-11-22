@@ -9,6 +9,7 @@ from app.execution.router import OrderRequest, _reduces_position
 from tests.agents.test_core_cycle import positions, signal, stop_out, world  # noqa: F401  (fixtures)
 
 
+@pytest.mark.drill("S1")
 @pytest.mark.asyncio
 async def test_a_halt_during_analysis_stops_the_entry(world):
     original = world.pod.analyst.run
@@ -42,6 +43,7 @@ async def test_memory_reflection_runs_after_the_trade_lock_is_released(world):
     assert locked_during_memory == [False]
 
 
+@pytest.mark.drill("S2")
 @pytest.mark.asyncio
 async def test_exit_with_an_unreadable_broker_does_not_sell_on_a_stale_view(world):
     await world.pod.run_cycle()
@@ -65,6 +67,7 @@ async def test_exit_with_an_unreadable_broker_does_not_sell_on_a_stale_view(worl
     assert world.rows(skip_reason="broker_state_unavailable")
 
 
+@pytest.mark.drill("S3")
 @pytest.mark.asyncio
 async def test_flatten_without_a_price_fills_nothing_at_zero_and_reports_what_is_left(world):
     await world.pod.run_cycle()
@@ -77,6 +80,7 @@ async def test_flatten_without_a_price_fills_nothing_at_zero_and_reports_what_is
     assert world.rows(action="executed", signal="EXIT") == []
 
 
+@pytest.mark.drill("S8")
 @pytest.mark.asyncio
 async def test_an_unknown_exchange_keeps_the_stop_monitor_on(world):
     world.pod.config["agents"]["market_gate"] = True

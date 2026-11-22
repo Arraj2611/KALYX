@@ -221,6 +221,7 @@ async def test_exit_with_nothing_open_places_no_order(world):
     assert world.rows(action="skipped")[0].skip_reason == "no_position_to_exit"
 
 
+@pytest.mark.drill("S11")
 @pytest.mark.asyncio
 async def test_exit_is_never_blocked_by_the_daily_loss_limit(world):
     pod = world.build(guardian={"max_loss_day": 10})
@@ -233,6 +234,7 @@ async def test_exit_is_never_blocked_by_the_daily_loss_limit(world):
     assert await positions(world) == []
 
 
+@pytest.mark.drill("S11")
 @pytest.mark.asyncio
 async def test_realised_loss_blocks_the_next_entry(world):
     pod = world.build(guardian={"max_loss_day": 20})
@@ -307,6 +309,7 @@ async def test_failing_model_is_reported_not_swallowed(world):
     assert world.pod.get_status()["last_cycle"]["errors"] == 1
 
 
+@pytest.mark.drill("S12")
 @pytest.mark.asyncio
 async def test_restarted_pod_still_enforces_the_stop(world):
     await world.pod.run_cycle()
@@ -437,6 +440,7 @@ async def test_monitor_closes_a_stopped_position_without_waiting_for_the_cycle(w
     assert world.ollama.count("analyst") == 1  # only the first cycle ever asked the model
 
 
+@pytest.mark.drill("S6")
 @pytest.mark.asyncio
 async def test_monitor_and_cycle_never_double_close(world):
     await world.pod.run_cycle()
@@ -475,6 +479,7 @@ async def test_monitor_survives_a_broker_error(world, monkeypatch):
     assert closed and calls["n"] >= 2
 
 
+@pytest.mark.drill("S3")
 @pytest.mark.asyncio
 async def test_missing_price_alerts_once_after_three_checks_then_again_after_recovery(world):
     await world.pod.run_cycle()
@@ -538,6 +543,7 @@ async def test_the_gate_can_be_disabled(world):
     assert result["evaluated"] == 1
 
 
+@pytest.mark.drill("S8")
 @pytest.mark.asyncio
 async def test_listed_holiday_closes_the_gate(world):
     from app.markets.calendar import MarketCalendar

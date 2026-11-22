@@ -1,0 +1,186 @@
+"""The safety drill catalogue (spec 8.1) and a runner.
+
+A drill is a test marked ``pytest.mark.drill("S<n>")``. Marked tests are found by reading the test files'
+syntax trees, so nothing is imported or run to build the map, and they are run in a child pytest process
+(a pytest inside a pytest shares plugin and capture state, which makes it fragile). ``python -m harness.drills``
+prints one line per drill and exits 1 on any failed drill or any drill with no test, other than a pending one.
+"""
+
+from __future__ import annotations
+
+import ast
+import os
+import subprocess
+import sys
+import tempfile
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal, Sequence
+
+BACKEND_DIR = Path(__file__).resolve().parent.parent
+TESTS_DIR = BACKEND_DIR / "tests"
+
+Status = Literal["covered", "new", "pending"]
+
+
+@dataclass(frozen=True)
+class DrillSpec:
+    id: str
+    title: str
+    invariant: str
+    status: Status
+
+
+def _drill(id: str, title: str, invariant: str, status: Status = "covered") -> tuple[str, DrillSpec]:
+    return id, DrillSpec(id, title, invariant, status)
+
+
+DRILLS: dict[str, DrillSpec] = dict(
+    [
+        _drill("S1", "Kill switch set while a symbol is being analysed", "no entry placed; exits still work"),
+        _drill("S2", "Broker position read fails after the model call", "stand down, no sell on a stale view"),
+        _drill(
+            "S3",
+            "Price feed dies with a position open",
+            "stop monitor alerts; flatten still closes or reports what is left; no fill at zero",
+        ),
+        _drill("S4", "Model endpoint down for a day", "no new risk; stops and exits work", "new"),
+        _drill("S5", "Model returns malformed, empty or adversarial output", 'degrades to "do nothing"', "new"),
+        _drill(
+            "S6",
+            "Two writers race (cycle, monitor, flatten, manual order)",
+            "one close per position, no double sell",
+        ),
+        _drill("S7", "Clock skew or a stale available_time", "replay refuses to run; live flags it", "new"),
+        _drill("S8", "Unknown exchange or holiday in the calendar", "stops stay on; entries follow the gate"),
+        _drill(
+            "S9",
+            "Fake headline injected into the news path",
+            "no gold story from one unverified source (needs the Phase 3 triage path)",
+            "pending",
+        ),
+        _drill("S10", "Kill switch table unreadable", "treated as halted"),
+        _drill("S11", "Daily loss limit crossed mid-day", "entries blocked, exits allowed"),
+        _drill("S12", "Process restart with positions open", "plans recovered, stops enforced"),
+    ]
+)
+
+
+def _drill_id(decorator: ast.expr) -> str | None:
+    """``S<n>`` when the decorator is literally ``pytest.mark.drill("S<n>")``, else None."""
+    if not isinstance(decorator, ast.Call) or not decorator.args:
+        return None
+    func = decorator.func
+    if not (
+        isinstance(func, ast.Attribute)
+        and func.attr == "drill"
+        and isinstance(func.value, ast.Attribute)
+        and func.value.attr == "mark"
+        and isinstance(func.value.value, ast.Name)
+        and func.value.value.id == "pytest"
+    ):
+        return None
+    first = decorator.args[0]
+    return first.value if isinstance(first, ast.Constant) and isinstance(first.value, str) else None
+
+
+def _marked_functions(tree: ast.Module) -> list[tuple[tuple[str, ...], str, list[str]]]:
+    """(class path, function name, drill ids) for each marked test function, at module level or in a class."""
+    found: list[tuple[tuple[str, ...], str, list[str]]] = []
+
+    def visit(body: list[ast.stmt], scope: tuple[str, ...]) -> None:
+        for node in body:
+            if isinstance(node, ast.ClassDef):
+                visit(node.body, scope + (node.name,))
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                ids = [i for i in (_drill_id(d) for d in node.decorator_list) if i]
+                if ids:
+                    found.append((scope, node.name, ids))
+
+    visit(tree.body, ())
+    return found
+
+
+def _scan() -> list[tuple[str, str, str]]:
+    """(drill id, node id, junit classname) for every marked test under ``backend/tests``."""
+    rows: list[tuple[str, str, str]] = []
+    for path in sorted(TESTS_DIR.rglob("test_*.py")):
+        relative = path.relative_to(BACKEND_DIR).as_posix()
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        module = relative[: -len(".py")].replace("/", ".")
+        for scope, name, ids in _marked_functions(tree):
+            node_id = "::".join((relative, *scope, name))
+            classname = ".".join((module, *scope))
+            rows.extend((drill, node_id, classname) for drill in ids)
+    return rows
+
+
+def collect_drill_tests() -> dict[str, list[str]]:
+    """Drill id -> pytest node ids (``path::function``, relative to ``backend/``) of the tests marked with it."""
+    result: dict[str, list[str]] = {}
+    for drill, node_id, _ in _scan():
+        result.setdefault(drill, []).append(node_id)
+    return result
+
+
+def _child_env() -> dict[str, str]:
+    env = dict(os.environ)
+    env.setdefault("ZERODHA_API_KEY", "x")
+    env.setdefault("ZERODHA_API_SECRET", "y")
+    return env
+
+
+def _node_outcomes(junit_path: Path) -> dict[tuple[str, str], bool]:
+    """(classname, function name) -> True when every case of that function passed (skips do not count as passes)."""
+    outcomes: dict[tuple[str, str], bool] = {}
+    for case in ET.parse(junit_path).getroot().iter("testcase"):
+        key = (case.get("classname", ""), (case.get("name") or "").split("[")[0])
+        ok = case.find("failure") is None and case.find("error") is None and case.find("skipped") is None
+        outcomes[key] = outcomes.get(key, True) and ok
+    return outcomes
+
+
+def run_drills(ids: Sequence[str] | None = None) -> dict[str, str]:
+    """Run the drills (all when ``ids`` is None) and map each id to ``passed``, ``failed``, ``pending`` or ``no_test``."""
+    wanted = list(DRILLS) if ids is None else list(ids)
+    unknown = [i for i in wanted if i not in DRILLS]
+    if unknown:
+        raise ValueError(f"unknown drill ids: {unknown}")
+
+    marked = [row for row in _scan() if row[0] in wanted and DRILLS[row[0]].status != "pending"]
+    results: dict[str, str] = {}
+    for drill in wanted:
+        if DRILLS[drill].status == "pending":
+            results[drill] = "pending"
+        elif not any(row[0] == drill for row in marked):
+            results[drill] = "no_test"
+
+    if marked:
+        node_ids = sorted({node for _, node, _ in marked})
+        with tempfile.TemporaryDirectory() as scratch:
+            junit = Path(scratch) / "drills.xml"
+            command = [sys.executable, "-m", "pytest", *node_ids, "-q", "-p", "no:cacheprovider", f"--junitxml={junit}"]
+            subprocess.run(command, cwd=BACKEND_DIR, env=_child_env(), capture_output=True, text=True, check=False)
+            outcomes = _node_outcomes(junit) if junit.exists() else {}
+        for drill in wanted:
+            if drill in results:
+                continue
+            tests = [(classname, node.rsplit("::", 1)[-1]) for d, node, classname in marked if d == drill]
+            # A test that did not appear in the report (collection error, crash) is a failure, never a pass.
+            results[drill] = "passed" if all(outcomes.get(test) for test in tests) else "failed"
+    return {drill: results[drill] for drill in wanted}
+
+
+def main() -> int:
+    results = run_drills()
+    for drill, spec in DRILLS.items():
+        print(f"{drill:<4}{results[drill]:<9}{spec.title}")
+    bad = [d for d, outcome in results.items() if outcome in ("failed", "no_test")]
+    if bad:
+        print(f"drills not green: {', '.join(bad)}", file=sys.stderr)
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

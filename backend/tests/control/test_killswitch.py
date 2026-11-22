@@ -1,3 +1,4 @@
+import pytest
 from sqlalchemy.orm import sessionmaker
 
 from app.control.killswitch import KillSwitch
@@ -41,6 +42,7 @@ def test_halt_persists_across_instances(engine):
     assert KillSwitch(Session).is_halted("anything") is True
 
 
+@pytest.mark.drill("S10")
 def test_read_failure_counts_as_halted(session):
     def broken():
         raise RuntimeError("database down")
