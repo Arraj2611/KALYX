@@ -31,6 +31,7 @@ from app.decisions.models import DecisionLog
 from app.markets.calendar import MarketCalendar
 from harness.cassette import MissingCassetteEntry
 from harness.clock import ControlledClock
+from harness.ledger import config_manifest
 from harness.recording import PRICE_TICK, price_source_from_store
 from harness.store import EventStore, make_session_factory
 
@@ -263,9 +264,13 @@ async def replay(spec: ReplaySpec, router: Any, *, prompts_dir: Path, ledger: An
         for p in sorted(positions, key=lambda p: p.symbol)
         if p.quantity != 0
     )
+    llm = config.get("agents", {}).get("llm", {})  # where the pod reads its model ids
+    manifest = config_manifest(
+        pod_config=config, prompts_dir=prompts_dir, model_ids=[llm.get("quick_model", ""), llm.get("deep_model", "")]
+    )
     record = RunRecord(
         spec_name=spec.name,
-        config_hash=_sha256(spec.pod_config),
+        config_hash=manifest.hash,
         data_class=spec.data_class,
         decisions=tuple(decisions),
         final_positions=final_positions,
