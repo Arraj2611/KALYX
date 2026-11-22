@@ -53,7 +53,9 @@ class Cassette:
         if not self._path.exists():
             return
         text = self._path.read_bytes().decode("utf-8", errors="replace")
-        for number, line in enumerate(text.splitlines(), start=1):
+        # Split on "\n" only: str.splitlines() also breaks on U+2028, U+2029 and U+0085, which
+        # json.dumps(ensure_ascii=False) writes raw inside a response.
+        for number, line in enumerate(text.split("\n"), start=1):
             if not line.strip():
                 continue
             try:

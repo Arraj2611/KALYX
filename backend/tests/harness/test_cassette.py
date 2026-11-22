@@ -193,3 +193,47 @@ def test_a_put_after_a_truncated_line_is_not_swallowed(tmp_path):
     cassette = Cassette(path)
     cassette.put("k", "v", {})
     assert Cassette(path).get("k") == {"response": "v", "meta": {}}
+
+
+def test_responses_with_unicode_line_separators_survive_a_reload(tmp_path):
+    # json.dumps(ensure_ascii=False) writes U+2028, U+2029 and U+0085 raw; str.splitlines() splits on them.
+    path = tmp_path / "c.jsonl"
+    tricky = "before mid after\x85end"
+    cassette = Cassette(path)
+    cassette.put("tricky", tricky, {"model": "m"})
+    cassette.put("plain", "normal", {"model": "m"})
+
+    reloaded = Cassette(path)
+    assert reloaded.get("tricky") == {"response": tricky, "meta": {"model": "m"}}
+    assert reloaded.get("plain") == {"response": "normal", "meta": {"model": "m"}}
+
+
+def test_pod_with_debate_registers_the_named_models_on_the_injected_router(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock, MagicMock
+    from types import SimpleNamespace
+
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+
+    import app.data.models  # noqa: F401
+    from app.brokers.paper.adapter import PaperAdapter
+    from app.data.database import Base
+    from tests.agents.test_core_cycle import FakeMarket, make_pod
+
+    monkeypatch.chdir(tmp_path)
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    Base.metadata.create_all(engine)
+    session = sessionmaker(bind=engine)()
+    adapter = PaperAdapter({"initial_capital": 1_000_000, "slippage_pct": 0}, price_source=FakeMarket({"NIFTY": 100.0}))
+    alerts = MagicMock()
+    alerts.send_warning = AsyncMock()
+    scripted = ScriptedRouter()
+
+    make_pod(
+        tmp_path, SimpleNamespace(url="http://127.0.0.1:9"), adapter, session, alerts,
+        agents={"debate": {"enabled": True}}, llm_router=scripted,
+    )
+
+    assert set(scripted.named) == {"bullish", "bearish", "judge"}
+    session.close()
