@@ -24,6 +24,7 @@ from harness.sensors.nse_catalog import (
     SMALL_KINDS,
     FileFormat,
     FileKind,
+    event_time_for,
     filename_for,
     formats_for,
     url_for,
@@ -43,6 +44,7 @@ class DayStatus(str, Enum):
     COMPLETE = "complete"  # every kind has a fetched file
     NO_SESSION = "no_session"  # both small files absent past the grace window: a holiday, nothing was published
     PARTIAL = "partial"  # something fetched, something else absent or failed past the grace window
+    FAILED = "failed"  # nothing fetched and a file keeps failing past the grace window: a gap, not a holiday
     PENDING = "pending"  # not decided yet: more fetching, or more time, is needed
 
 
@@ -122,6 +124,16 @@ class NseArchive:
             return False
 
         fetched_at = self._clock()  # read after the fetch: the file did not exist for us before this moment
+        close = event_time_for(day)
+        if fetched_at < close:
+            # Refuse before anything is written: a pre-close body saved to the canonical path would turn the real
+            # file, fetched after the close, into a revision with the wrong availability.
+            detail = (
+                f"{kind.value} ({fmt.value}) for {day:%Y-%m-%d}: fetched_at {fetched_at.isoformat()} is earlier "
+                f"than the trading day's close {close.isoformat()}; not saved, registered or parsed"
+            )
+            self._store.mark(kind, fmt, day, DayState.FAILED, status=result.status, detail=detail)
+            return False
         try:
             saved = self._store.save_file(kind, fmt, day, result.body)
         except PayloadError as exc:
@@ -131,7 +143,7 @@ class NseArchive:
             registered = register_file(
                 self._events, saved, kind=kind, fmt=fmt, day=day, url=url, fetched_at=fetched_at
             )
-        except RegistrationError as exc:
+        except RegistrationError as exc:  # defence in depth: the pre-close check above should already have fired
             self._store.mark(kind, fmt, day, DayState.FAILED, status=result.status, detail=str(exc))
             return False
         if kind in SMALL_KINDS:
@@ -164,10 +176,13 @@ class NseArchive:
 
         if len(fetched) == len(states):
             return DayStatus.COMPLETE
-        if not fetched and all(states[k] is DayState.ABSENT for k in SMALL_KINDS) and past_window:
-            return DayStatus.NO_SESSION
         if fetched and settled_bad:
             return DayStatus.PARTIAL
+        if not fetched and past_window:
+            if any(s is DayState.FAILED for s in states.values()):
+                return DayStatus.FAILED
+            if all(states[k] is DayState.ABSENT for k in SMALL_KINDS):
+                return DayStatus.NO_SESSION
         return DayStatus.PENDING
 
     def _kind_states(self, day: date) -> dict[FileKind, DayState]:

@@ -9,7 +9,7 @@ import pytest
 
 from harness.sensors.nse_archive import DayReport, DayStatus, NseArchive
 from harness.sensors.nse_archive_store import ArchiveStore, DayState
-from harness.sensors.nse_catalog import IST, FileFormat, FileKind, formats_for, url_for
+from harness.sensors.nse_catalog import IST, SMALL_KINDS, FileFormat, FileKind, formats_for, url_for
 from harness.sensors.nse_fetch import Fetcher, RefusedError, Response
 from harness.store import EventStore, make_session_factory
 from tests.harness.sensors.test_archive_store import valid_payloads
@@ -409,20 +409,91 @@ def test_overlap_aggregation_across_formats(rig: Rig):
     assert rig.archive.day_status(day, late) is DayStatus.COMPLETE
 
 
-def test_fetched_at_is_read_after_the_fetch(tmp_path: Path):
-    """The clock moves while the (slow) fetch runs; the registered fetched_at is the later reading."""
-    rig = Rig(tmp_path, ist(2024, 7, 16, 7, 30))
-    after = ist(2024, 7, 16, 7, 45)
+def test_fetched_at_is_read_after_each_fetch(tmp_path: Path):
+    """Each request moves the clock to its own distinct moment; every file's fetched_at is its own request's."""
+    rig = Rig(tmp_path, ist(2024, 7, 16, 7, 0))
     rig.transport.serve_ok(DAY)
     real_get = rig.transport.get
+    set_during: dict[str, datetime] = {}
 
     def slow_get(url: str) -> Response:
-        rig.clock.set(after)
+        moment = ist(2024, 7, 16, 7, 10 + len(rig.transport.calls))  # the call count depends on the request index
+        rig.clock.set(moment)
+        set_during[url] = moment
         return real_get(url)
 
     rig.transport.get = slow_get  # type: ignore[method-assign]
 
     rig.archive.fetch_day(DAY)
 
-    item = rig.events.latest("nse_file", ist(2024, 7, 17), key_prefix="index_close|")
-    assert item.payload["fetched_at"] == after.isoformat()
+    assert len(set(set_during.values())) == 4
+    for kind in ALL_KINDS:
+        fmt = FileFormat.NEW if kind in (FileKind.CASH, FileKind.FNO) else FileFormat.PLAIN
+        item = rig.events.latest("nse_file", ist(2024, 7, 17), key_prefix=f"{kind.value}|")
+        assert item.payload["fetched_at"] == set_during[url_for(kind, fmt, DAY)].isoformat(), kind
+
+
+def test_a_pre_close_fetch_leaves_nothing_behind_and_the_real_file_registers_cleanly_later(rig: Rig):
+    rig.clock.set(ist(2024, 7, 15, 12, 0))  # before the 15:30 IST close
+    rig.transport.serve_ok(DAY)
+
+    first = rig.archive.fetch_day(DAY)
+
+    assert set(first.kinds.values()) == {"failed"}
+    detail = rig.store.get(FileKind.CASH, FileFormat.NEW, DAY).last_detail
+    assert "cash" in detail and "new" in detail and "2024-07-15" in detail and "close" in detail
+    assert not [p for p in rig.store.root.rglob("*") if p.is_file()]  # nothing saved under the archive root
+    assert count(rig, "nse_file") == 0
+    assert count(rig, "participant_oi") == 0
+    assert count(rig, "index_close") == 0
+
+    rig.clock.set(ist(2024, 7, 20, 9, 0))  # long after the bound (08:00 IST on 2024-07-16): the bound wins
+    second = rig.archive.fetch_day(DAY)
+
+    assert second.status is DayStatus.COMPLETE
+    assert count(rig, "nse_file") == 4
+    for kind in ALL_KINDS:
+        item = rig.events.latest("nse_file", ist(2024, 7, 21), key_prefix=f"{kind.value}|")
+        assert item.payload["availability"] == "assumed", kind
+        assert item.available_time == ist(2024, 7, 16, 8, 0).astimezone(timezone.utc), kind
+        assert Path(item.payload["path"]).parent == (rig.store.root / kind.value / "2024"), kind  # base slot
+    cash = rig.store.get(FileKind.CASH, FileFormat.NEW, DAY)
+    assert Path(cash.path).name == "BhavCopy_NSE_CM_0_0_0_20240715_F_0000.csv.zip"  # the base slot, not a revision
+
+
+# ---- day status when nothing was fetched -----------------------------------------------------------------------------
+
+LATE = date(2024, 7, 30)  # past the grace window for DAY
+EARLY = date(2024, 7, 16)  # inside it
+
+
+def mark_all(rig: Rig, state: DayState, kinds=None) -> None:
+    for kind in kinds or ALL_KINDS:
+        for fmt in formats_for(kind, DAY):
+            rig.store.mark(kind, fmt, DAY, state)
+
+
+def test_all_kinds_failed_past_the_window_is_failed(rig: Rig):
+    mark_all(rig, DayState.FAILED)
+    assert rig.archive.day_status(DAY, LATE) is DayStatus.FAILED
+    assert rig.archive.day_status(DAY, EARLY) is DayStatus.PENDING
+
+
+def test_small_kinds_absent_with_cash_failed_past_the_window_is_failed_not_no_session(rig: Rig):
+    mark_all(rig, DayState.ABSENT, SMALL_KINDS)
+    mark_all(rig, DayState.FAILED, [FileKind.CASH])
+    assert rig.archive.day_status(DAY, LATE) is DayStatus.FAILED
+    assert rig.archive.day_status(DAY, EARLY) is DayStatus.PENDING
+
+
+def test_small_kinds_absent_with_cash_and_fno_absent_or_pending_is_still_no_session(rig: Rig):
+    mark_all(rig, DayState.ABSENT, SMALL_KINDS)
+    mark_all(rig, DayState.ABSENT, [FileKind.CASH])
+    mark_all(rig, DayState.PENDING, [FileKind.FNO])
+    assert rig.archive.day_status(DAY, LATE) is DayStatus.NO_SESSION
+
+
+def test_one_kind_fetched_and_one_failed_past_the_window_is_partial(rig: Rig):
+    mark_all(rig, DayState.FETCHED, [FileKind.CASH])
+    mark_all(rig, DayState.FAILED, [FileKind.FNO])
+    assert rig.archive.day_status(DAY, LATE) is DayStatus.PARTIAL
