@@ -90,7 +90,8 @@ def backfill(
     today: date,
     progress: Callable[[DayReport], None] | None = None,
 ) -> RunSummary:
-    return _run(archive, weekdays(start, end), today=today, progress=progress)
+    # a date after today cannot have files yet: asking would only record 404s that never settle
+    return _run(archive, weekdays(start, min(end, today)), today=today, progress=progress)
 
 
 def daily(archive: NseArchive, *, today: date, lookback_days: int = 7) -> RunSummary:

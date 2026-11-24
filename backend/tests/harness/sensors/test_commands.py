@@ -475,3 +475,51 @@ def test_status_does_not_count_a_holiday_as_a_gap_and_ignores_days_after_today(r
     assert report.end == date(2024, 7, 26)
     assert report.counts == {"complete": 0, "no_session": 1, "partial": 0, "failed": 0, "pending": 3}
     assert report.gaps == [(TUE, nothing_yet), (WED, nothing_yet), (TODAY, nothing_yet)]  # nothing after today
+
+
+# ---- dates after today are never requested ----------------------------------------------------------------------
+
+
+def test_backfill_never_requests_a_date_after_today_and_still_asks_about_today(rig: Rig):
+    for day in (MON, TUE, WED):
+        rig.transport.serve_ok(day)
+    for url in urls(TODAY):  # today's files are not published yet: 404 inside the grace window
+        rig.transport.serve(url, not_found())
+
+    summary = backfill(rig.archive, MON, date(2024, 8, 18), today=TODAY)  # the end is a month in the future
+
+    assert sorted(rig.transport.calls) == sorted(urls(MON) + urls(TUE) + urls(WED) + urls(TODAY))
+    assert rig.store.rows(date(2024, 7, 19), date(2024, 12, 31)) == []  # no manifest rows for future dates
+    assert summary.days_processed == 4 and summary.complete == 3 and summary.pending == 1
+    assert rig.archive.day_status(TODAY, TODAY) is DayStatus.PENDING
+
+    rig.transport.calls.clear()
+    backfill(rig.archive, MON, date(2024, 8, 18), today=TODAY)  # today is still undecided: asked again, only today
+    assert sorted(rig.transport.calls) == sorted(urls(TODAY))
+
+
+def test_backfill_with_start_after_today_makes_no_requests(rig: Rig):
+    summary = backfill(rig.archive, date(2024, 7, 22), date(2024, 7, 26), today=TODAY)
+
+    assert rig.transport.calls == []
+    assert summary.days_processed == 0 and not summary.stopped_by_refusal
+    assert rig.store.rows(date(2024, 7, 1), date(2024, 12, 31)) == []
+
+
+def test_backfill_with_start_after_end_makes_no_requests(rig: Rig):
+    summary = backfill(rig.archive, WED, MON, today=TODAY)
+
+    assert rig.transport.calls == []
+    assert summary.days_processed == 0
+    assert rig.store.rows(date(2024, 7, 1), date(2024, 12, 31)) == []
+
+
+def test_daily_never_requests_a_date_after_today(rig: Rig):
+    rig.clock.set(ist(2024, 7, 16, 20, 0))
+    rig.transport.serve_ok(TUE)  # only today's and earlier files are scripted; anything else fails the test
+
+    summary = daily(rig.archive, today=TUE, lookback_days=0)
+
+    assert sorted(rig.transport.calls) == sorted(urls(TUE))
+    assert summary.complete == 1
+    assert rig.store.rows(WED, date(2024, 12, 31)) == []
