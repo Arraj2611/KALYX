@@ -85,13 +85,26 @@ def _validate_zip(kind: FileKind, fmt: FileFormat, body: bytes, expected: str) -
         except (zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError, RuntimeError, OSError) as exc:
             raise _fail(kind, fmt, f"zip is truncated or corrupt: {exc}") from None
     lines = _lines(head)
-    if not head or not lines[0].startswith(expected):
+    if not head.strip():
+        raise _fail(kind, fmt, "empty CSV member")
+    if not lines[0].startswith(expected):
         raise _fail(kind, fmt, f"unexpected CSV header, wanted a line starting {expected!r}, got {lines[0][:80]!r}")
-    if fmt is FileFormat.NEW and len(lines) > 1 and lines[1].strip():
-        cells = lines[1].split(",")
+    data = _data_rows(kind, fmt, lines[1:])
+    if fmt is FileFormat.NEW:
+        cells = data[0].split(",")
         want = _NEW_SEGMENT[kind]
-        if len(cells) > _SGMT_INDEX and cells[_SGMT_INDEX] != want:
+        if len(cells) <= _SGMT_INDEX:
+            raise _fail(kind, fmt, f"first data row is too short to read the segment: {data[0][:80]!r}")
+        if cells[_SGMT_INDEX] != want:
             raise _fail(kind, fmt, f"first data row is segment {cells[_SGMT_INDEX]!r}, wanted {want!r}")
+
+
+def _data_rows(kind: FileKind, fmt: FileFormat, after_header: list[str]) -> list[str]:
+    """The non-blank lines after the header row; a file with none is a truncated or empty file, not data."""
+    rows = [line for line in after_header if line.strip()]
+    if not rows:
+        raise _fail(kind, fmt, "no data rows after the header")
+    return rows
 
 
 def _validate_plain(kind: FileKind, fmt: FileFormat, body: bytes) -> None:
@@ -103,12 +116,14 @@ def _validate_plain(kind: FileKind, fmt: FileFormat, body: bytes) -> None:
             raise _fail(
                 kind, fmt, f"unexpected header, wanted a line starting {_INDEX_CLOSE_HEADER!r}, got {lines[0][:80]!r}"
             )
+        _data_rows(kind, fmt, lines[1:])
         return
     # participant OI: a title line (doubled quotes on the real file), then the column header
     if not lines[0].lstrip('"').startswith(_PARTICIPANT_TITLE):
         raise _fail(kind, fmt, f"unexpected title line, wanted {_PARTICIPANT_TITLE!r}, got {lines[0][:80]!r}")
     if len(lines) < 2 or not lines[1].startswith(_PARTICIPANT_HEADER):
         raise _fail(kind, fmt, f"unexpected header, wanted a second line starting {_PARTICIPANT_HEADER!r}")
+    _data_rows(kind, fmt, lines[2:])
 
 
 def validate_payload(kind: FileKind, fmt: FileFormat, body: bytes) -> None:

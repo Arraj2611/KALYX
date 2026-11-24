@@ -323,3 +323,92 @@ def test_manifest_persists_across_store_instances_and_does_not_touch_the_event_s
     reopened = ArchiveStore(tmp_path / "a", make_session_factory(url))
     assert reopened.get(FileKind.CASH, FileFormat.OLD, DAY).attempts == 1
     assert "nse_manifest" not in Base.metadata.tables
+
+
+# ---- header-only and malformed content is not data -----------------------------------------------------------
+
+
+_ZIP_HEADERS_BY_CASE = [
+    (FileKind.CASH, FileFormat.OLD, "cm28JUN2024bhav.csv", _CASH_OLD_HEADER),
+    (FileKind.FNO, FileFormat.OLD, "fo28JUN2024bhav.csv", _FNO_OLD_HEADER),
+    (FileKind.CASH, FileFormat.NEW, "BhavCopy_NSE_CM_0_0_0_20240628_F_0000.csv", _UDIFF_HEADER),
+    (FileKind.FNO, FileFormat.NEW, "BhavCopy_NSE_FO_0_0_0_20240628_F_0000.csv", _UDIFF_HEADER),
+]
+
+
+def test_empty_csv_zip_is_rejected():
+    for kind, fmt, member, _ in _ZIP_HEADERS_BY_CASE:
+        with pytest.raises(PayloadError, match=kind.value):
+            validate_payload(kind, fmt, make_zip(member, ""))
+
+
+@pytest.mark.parametrize("nl", ["\n", "\r\n"])
+@pytest.mark.parametrize("trailing_newline", [True, False])
+def test_header_only_zip_is_rejected(trailing_newline: bool, nl: str):
+    for kind, fmt, member, header in _ZIP_HEADERS_BY_CASE:
+        text = header + ("\n" if trailing_newline else "")
+        with pytest.raises(PayloadError, match=f"{kind.value}.*no data rows"):
+            validate_payload(kind, fmt, make_zip(member, text, nl=nl))
+    # blank lines after the header are not data either
+    with pytest.raises(PayloadError, match="no data rows"):
+        validate_payload(FileKind.CASH, FileFormat.OLD, make_zip("c.csv", _CASH_OLD_HEADER + "\n\n  \n"))
+
+
+def test_header_only_plain_files_are_rejected():
+    for text in (_INDEX_HEADER, _INDEX_HEADER + "\n", _INDEX_HEADER + "\r\n\r\n"):
+        with pytest.raises(PayloadError, match="index_close.*no data rows"):
+            validate_payload(FileKind.INDEX_CLOSE, FileFormat.PLAIN, text.encode())
+    for text in (
+        _PARTICIPANT_TITLE + "\r\n" + _PARTICIPANT_HEADER,
+        _PARTICIPANT_TITLE + "\r\n" + _PARTICIPANT_HEADER + "\r\n",
+        _PARTICIPANT_TITLE + "\r\n" + _PARTICIPANT_HEADER + "\r\n\r\n",
+    ):
+        with pytest.raises(PayloadError, match="participant_oi.*no data rows"):
+            validate_payload(FileKind.PARTICIPANT_OI, FileFormat.PLAIN, text.encode())
+
+
+def test_header_only_new_cash_file_is_not_accepted_as_fno():
+    body = make_zip("BhavCopy_NSE_CM_0_0_0_20240628_F_0000.csv", _UDIFF_HEADER + "\n")
+    with pytest.raises(PayloadError, match="fno"):
+        validate_payload(FileKind.FNO, FileFormat.NEW, body)
+
+
+def test_new_format_first_row_too_short_to_read_the_segment_is_rejected():
+    for kind, fmt, member, header in _ZIP_HEADERS_BY_CASE:
+        if fmt is not FileFormat.NEW:
+            continue
+        for row in ("2024-06-28", "2024-06-28,2024-06-28", "garbage"):
+            with pytest.raises(PayloadError, match=kind.value):
+                validate_payload(kind, fmt, make_zip(member, header + "\n" + row + "\n"))
+    # wrong segment still rejected
+    with pytest.raises(PayloadError, match="segment"):
+        validate_payload(
+            FileKind.CASH,
+            FileFormat.NEW,
+            make_zip("BhavCopy_NSE_CM_0_0_0_20240628_F_0000.csv", _UDIFF_HEADER + "\n" + FNO_NEW_ROW + "\n"),
+        )
+
+
+def test_plain_csv_passed_to_a_zip_kind_is_rejected():
+    plain = (_CASH_OLD_HEADER + "\nAAA,EQ,1\n").encode()
+    for kind, fmt, _, _ in _ZIP_HEADERS_BY_CASE:
+        with pytest.raises(PayloadError, match=kind.value):
+            validate_payload(kind, fmt, plain)
+
+
+def test_single_data_row_files_of_each_kind_still_pass():
+    for kind, fmt, member, header in _ZIP_HEADERS_BY_CASE:
+        row = {
+            (FileKind.CASH, FileFormat.OLD): "AAA,EQ,1",
+            (FileKind.FNO, FileFormat.OLD): "FUTSTK,A,1",
+            (FileKind.CASH, FileFormat.NEW): CASH_NEW_ROW,
+            (FileKind.FNO, FileFormat.NEW): FNO_NEW_ROW,
+        }[(kind, fmt)]
+        validate_payload(kind, fmt, make_zip(member, header + "\n" + row))  # no trailing newline
+        validate_payload(kind, fmt, make_zip(member, header + "\r\n" + row + "\r\n", nl="\r\n"))
+    validate_payload(FileKind.INDEX_CLOSE, FileFormat.PLAIN, (_INDEX_HEADER + "\nNifty 50,1").encode())
+    validate_payload(
+        FileKind.PARTICIPANT_OI,
+        FileFormat.PLAIN,
+        (_PARTICIPANT_TITLE + "\r\n" + _PARTICIPANT_HEADER + "\r\nCLIENT,1").encode(),
+    )
