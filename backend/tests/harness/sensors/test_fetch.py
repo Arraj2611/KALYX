@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import random
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -157,6 +158,106 @@ def test_jitter_is_deterministic_with_a_seeded_rng():
     assert first != waits(43)
 
 
+@pytest.mark.parametrize(
+    "script",
+    [
+        [Response(403, b""), Response(403, b""), Response(503, b"")],
+        [Response(429, b""), Response(429, b""), TimeoutError("slow")],
+        [Response(403, b""), Response(403, b""), OSError("reset")],
+        [Response(403, b""), Response(403, b""), Response(401, b"")],
+        [Response(403, b""), Response(503, b""), Response(403, b"")],
+    ],
+)
+def test_a_refusal_seen_in_any_attempt_is_not_forgotten(script):
+    transport = FakeTransport({URL: script})
+    fetcher, _ = make_fetcher(transport)
+    with pytest.raises(RefusedError) as err:
+        fetcher.fetch(URL)
+    assert URL in str(err.value)
+
+
+def test_refusal_message_names_the_refusal_status_not_the_last_status():
+    transport = FakeTransport({URL: [Response(429, b""), Response(429, b""), Response(503, b"")]})
+    fetcher, _ = make_fetcher(transport)
+    with pytest.raises(RefusedError) as err:
+        fetcher.fetch(URL)
+    assert "429" in str(err.value)
+
+
+def test_pure_5xx_run_stays_transient():
+    transport = FakeTransport({URL: [Response(503, b"")] * 3})
+    fetcher, _ = make_fetcher(transport)
+    result = fetcher.fetch(URL)
+    assert result.outcome is Outcome.TRANSIENT
+    assert result.status == 503
+
+
+def test_403_then_404_is_not_a_refusal():
+    transport = FakeTransport({URL: [Response(403, b""), Response(404, b"")]})
+    fetcher, _ = make_fetcher(transport)
+    assert fetcher.fetch(URL).outcome is Outcome.NOT_FOUND
+
+
+def test_http_client_errors_are_retried_like_timeouts():
+    transport = FakeTransport({URL: [http.client.IncompleteRead(b"x"), Response(200, b"ok")]})
+    fetcher, clock = make_fetcher(transport)
+    assert fetcher.fetch(URL) == FetchResult(Outcome.OK, 200, b"ok")
+    assert clock.sleeps == [BACKOFF[0]]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [http.client.IncompleteRead(b"x"), http.client.BadStatusLine("junk"), http.client.LineTooLong("line")],
+)
+def test_http_client_errors_on_every_attempt_are_transient(error):
+    transport = FakeTransport({URL: [error, error, error]})
+    fetcher, clock = make_fetcher(transport)
+    result = fetcher.fetch(URL)
+    assert result.outcome is Outcome.TRANSIENT
+    assert result.status is None
+    assert len(transport.calls) == 3
+    assert clock.sleeps == [BACKOFF[0], BACKOFF[1]]
+
+
+def test_a_failed_request_still_counts_toward_the_gap():
+    other = URL + "2"
+    transport = FakeTransport(
+        {URL: [http.client.IncompleteRead(b"x")] * 3, other: [Response(200, b"")]}
+    )
+    fetcher, clock = make_fetcher(transport, min_gap_s=1.0, jitter_s=0.0, max_attempts=1)
+    fetcher.fetch(URL)
+    fetcher.fetch(other)
+    assert clock.sleeps == [pytest.approx(1.0)]
+
+
+class HookedTransport:
+    """A transport with the before_request hook, making several 'real' requests per get()."""
+
+    def __init__(self, requests_per_get: int):
+        self.before_request = None
+        self.requests_per_get = requests_per_get
+        self.real_requests = 0
+
+    def get(self, url: str) -> Response:
+        for _ in range(self.requests_per_get):
+            if self.before_request is not None:
+                self.before_request()
+            self.real_requests += 1
+        return Response(200, b"")
+
+
+def test_fetcher_installs_its_throttle_as_the_transport_hook_and_does_not_double_throttle():
+    transport = HookedTransport(requests_per_get=3)
+    fetcher, clock = make_fetcher(transport, min_gap_s=1.0, jitter_s=0.0)
+    assert transport.before_request is not None
+    fetcher.fetch(URL)
+    # 3 real requests inside one get(): 2 gaps of exactly 1.0, nothing extra before the first request
+    assert clock.sleeps == [pytest.approx(1.0), pytest.approx(1.0)]
+    fetcher.fetch(URL)
+    # the next fetch's first request is also gapped from the previous fetch's last request
+    assert clock.sleeps[2:] == [pytest.approx(1.0)] * 3
+
+
 # ---- UrllibTransport against a loopback server (never the real NSE) ----
 
 
@@ -175,6 +276,8 @@ class _Handler(BaseHTTPRequestHandler):
     def do_GET(self):  # noqa: N802
         server = self.server
         server.hits.append(self.path)
+        clock = getattr(server, "clock", None)
+        server.hit_times.append(clock.now if clock else None)
         server.seen_headers.append(dict(self.headers))
         has_cookie = "sess=abc" in (self.headers.get("Cookie") or "")
         if self.path == "/warm":
@@ -188,6 +291,11 @@ class _Handler(BaseHTTPRequestHandler):
                 self._reply(403, b"denied")
         elif self.path == "/always403":
             self._reply(403, b"denied")
+        elif self.path == "/redir":
+            self.send_response(302)
+            self.send_header("Location", "/landed")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
         elif self.path == "/missing":
             self._reply(404, b"nothing here")
         else:
@@ -198,6 +306,7 @@ class _Handler(BaseHTTPRequestHandler):
 def server():
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
     httpd.hits = []
+    httpd.hit_times = []
     httpd.seen_headers = []
     thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     thread.start()
@@ -256,3 +365,37 @@ def test_referer_and_user_agent_are_sent(server):
     headers = httpd.seen_headers[-1]
     assert headers["Referer"] == "https://www.nseindia.com/"
     assert headers["User-Agent"] == "TestAgent/1.0"
+
+
+def test_redirects_are_not_followed(server):
+    httpd, base = server
+    transport = UrllibTransport(timeout_s=5.0, warm_url=base + "/warm")
+    response = transport.get(base + "/redir")
+    assert response.status == 302
+    assert httpd.hits == ["/redir"]
+    assert "/landed" not in httpd.hits
+
+
+def test_before_request_runs_before_each_real_request_of_a_403_flow(server):
+    httpd, base = server
+    seen_at: list[int] = []
+    transport = UrllibTransport(
+        timeout_s=5.0, warm_url=base + "/warm", before_request=lambda: seen_at.append(len(httpd.hits))
+    )
+    assert transport.get(base + "/always403").status == 403
+    assert seen_at == [0, 1, 2]  # called before get, warm-up and retry, each time ahead of the server hit
+    assert httpd.hits == ["/always403", "/warm", "/always403"]
+
+
+def test_a_refused_url_keeps_one_gap_between_every_real_request(server):
+    httpd, base = server
+    clock = FakeClock()
+    httpd.clock = clock
+    transport = UrllibTransport(timeout_s=5.0, warm_url=base + "/warm")
+    fetcher = Fetcher(transport, sleep=clock.sleep, monotonic=clock.monotonic, min_gap_s=1.0, jitter_s=0.3)
+    with pytest.raises(RefusedError):
+        fetcher.fetch(base + "/always403")
+    assert len(httpd.hits) == 9  # 3 attempts x (get, warm-up, retry)
+    gaps = [b - a for a, b in zip(httpd.hit_times, httpd.hit_times[1:])]
+    assert len(gaps) == 8
+    assert all(g >= 1.0 - 1e-9 for g in gaps), gaps

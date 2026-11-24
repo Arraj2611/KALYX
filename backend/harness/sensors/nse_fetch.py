@@ -7,6 +7,7 @@ server in tests.
 
 from __future__ import annotations
 
+import http.client
 import random
 import time
 import urllib.error
@@ -77,17 +78,24 @@ class Fetcher:
         self._backoff_s = backoff_s
         self._rng = rng or random.Random()
         self._last_request_at: float | None = None
+        # A transport that makes several real requests per get() (warm-up, retry) throttles each of them
+        # through this hook, so the one-request-per-second rule holds for every real request.
+        self._hooked = hasattr(transport, "before_request")
+        if self._hooked:
+            transport.before_request = self._throttle_and_stamp  # type: ignore[attr-defined]
 
     def fetch(self, url: str) -> FetchResult:
         status: int | None = None
         detail = ""
+        refused_status: int | None = None  # a refusal seen in any attempt is never forgotten
         for attempt in range(self._max_attempts):
             if attempt > 0:
                 self._sleep(self._backoff_s[min(attempt - 1, len(self._backoff_s) - 1)])
-            self._throttle()
+            if not self._hooked:
+                self._throttle_and_stamp()
             try:
                 response = self._transport.get(url)
-            except (OSError, TimeoutError) as exc:
+            except (OSError, TimeoutError, http.client.HTTPException) as exc:
                 self._last_request_at = self._monotonic()
                 status, detail = None, f"{type(exc).__name__}: {exc}"
                 continue
@@ -98,20 +106,31 @@ class Fetcher:
             if status == 404:
                 return FetchResult(Outcome.NOT_FOUND, status)
             detail = f"HTTP {status}"
-            if status in _REFUSAL_STATUSES or status >= 500:
+            if status in _REFUSAL_STATUSES:
+                refused_status = status
                 continue
-            return FetchResult(Outcome.TRANSIENT, status, detail=detail)  # unexpected status: do not hammer
-        if status in _REFUSAL_STATUSES:
-            raise RefusedError(f"{url} refused with HTTP {status} after {self._max_attempts} attempts")
+            if status >= 500:
+                continue
+            break  # unexpected status: do not hammer
+        if refused_status is not None:
+            raise RefusedError(f"{url} refused with HTTP {refused_status} after {self._max_attempts} attempts")
         return FetchResult(Outcome.TRANSIENT, status, detail=detail)
 
-    def _throttle(self) -> None:
-        if self._last_request_at is None:
-            return
-        gap = self._min_gap_s + self._rng.uniform(0.0, self._jitter_s)
-        remaining = gap - (self._monotonic() - self._last_request_at)
-        if remaining > 0:
-            self._sleep(remaining)
+    def _throttle_and_stamp(self) -> None:
+        """Wait out the gap since the previous real request, then mark this request's start."""
+        if self._last_request_at is not None:
+            gap = self._min_gap_s + self._rng.uniform(0.0, self._jitter_s)
+            remaining = gap - (self._monotonic() - self._last_request_at)
+            if remaining > 0:
+                self._sleep(remaining)
+        self._last_request_at = self._monotonic()
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never follow a redirect: urllib then raises HTTPError(3xx), which becomes a plain Response."""
+
+    def redirect_request(self, *args, **kwargs):
+        return None
 
 
 class UrllibTransport:
@@ -120,11 +139,16 @@ class UrllibTransport:
         user_agent: str = DEFAULT_USER_AGENT,
         timeout_s: float = 40.0,
         warm_url: str = NSE_HOME,
+        before_request: Callable[[], None] | None = None,
     ) -> None:
         self._user_agent = user_agent
         self._timeout_s = timeout_s
         self._warm_url = warm_url
-        self._opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(CookieJar()))
+        # Called immediately before every real HTTP request this transport makes (get, warm-up, retry).
+        self.before_request = before_request
+        self._opener = urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(CookieJar()), _NoRedirect()
+        )
 
     def warm_up(self) -> None:
         """Visit the home page so the cookie jar holds the session cookies the archive expects."""
@@ -138,6 +162,8 @@ class UrllibTransport:
         return response
 
     def _request(self, url: str) -> Response:
+        if self.before_request is not None:
+            self.before_request()
         request = urllib.request.Request(
             url,
             headers={"User-Agent": self._user_agent, "Referer": NSE_HOME, "Accept": "*/*"},
