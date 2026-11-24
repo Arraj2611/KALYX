@@ -165,3 +165,16 @@ def test_an_ist_aware_fetch_at_the_bound_is_observed_at_that_instant(events):
     result = _register(events, fetched_at=fetched)
     assert result.availability == "observed"
     assert result.available_time == fetched == BOUND
+
+
+def test_a_repeat_registration_reports_the_stored_times_not_the_recomputed_ones(events):
+    """After a crash between the file item and the parsed item, a re-run must hand the stored times on."""
+    first = _register(events, fetched_at=_utc(2024, 6, 4, 14, 0))  # observed, same evening
+    assert first.availability == "observed"
+
+    again = _register(events, fetched_at=_utc(2026, 11, 24, 9, 0))  # recomputed would be the bound, "assumed"
+
+    assert again.added is False
+    assert again.key == first.key
+    assert again.available_time == first.available_time == _utc(2024, 6, 4, 14, 0)
+    assert again.availability == "observed"

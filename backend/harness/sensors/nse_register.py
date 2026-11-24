@@ -4,7 +4,8 @@ Point-in-time rule: a replay clock must never see a file before it was public. A
 (a backfill) is stamped with the assumed bound (08:00 IST on the next calendar day), not with the fetch time and
 never with the event time. A file fetched before the bound was demonstrably public by then, so its fetch time is
 used. A revision (changed bytes for an already-registered day) did not exist before we saw it, so it is always
-stamped with the fetch time. No wall-clock reads here: the fetch time is a parameter.
+stamped with the fetch time. Registering the same file again reports the stored item's times, not new ones.
+No wall-clock reads here: the fetch time is a parameter.
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ from harness.store import EventStore
 ITEM_KIND = "nse_file"
 SOURCE = "nse_archive"
 _HASH_PREFIX = 16
+_FAR_FUTURE = datetime(9999, 12, 31, tzinfo=timezone.utc)  # a read cutoff that excludes nothing
 
 Availability = Literal["observed", "assumed"]
 
@@ -92,4 +94,11 @@ def register_file(
     added = events.add(
         ITEM_KIND, key, event_time, available_time, payload, source=SOURCE
     )
+    if not added:
+        # A repeat (a re-run after a crash, or a revision seen again) must not report times that differ from the
+        # stored item: whatever is derived from this file (its parsed item) has to match what a replay sees.
+        stored = events.latest(ITEM_KIND, _FAR_FUTURE, key_prefix=key)
+        if stored is not None:
+            available_time = stored.available_time
+            availability = stored.payload.get("availability", availability)
     return RegisteredFile(key=key, available_time=available_time, availability=availability, added=added)

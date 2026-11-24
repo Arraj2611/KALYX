@@ -185,6 +185,10 @@ class NseArchive:
                 return DayStatus.NO_SESSION
         return DayStatus.PENDING
 
+    def kind_states(self, day: date) -> dict[FileKind, DayState]:
+        """One folded state per kind from the manifest (no network); the public face of ``_kind_states``."""
+        return self._kind_states(day)
+
     def _kind_states(self, day: date) -> dict[FileKind, DayState]:
         """One state per kind, folded across its formats (overlap days publish two).
 
