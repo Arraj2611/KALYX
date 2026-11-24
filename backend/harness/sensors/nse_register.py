@@ -24,6 +24,10 @@ _HASH_PREFIX = 16
 Availability = Literal["observed", "assumed"]
 
 
+class RegistrationError(ValueError):
+    """A file cannot be registered honestly (it claims to be fetched before it could exist)."""
+
+
 @dataclass(frozen=True)
 class RegisteredFile:
     key: str
@@ -59,6 +63,14 @@ def register_file(
 ) -> RegisteredFile:
     """Add one archived file to the event store. A revision is observed at ``fetched_at`` regardless of the bound."""
     fetched = _require_aware(fetched_at, "fetched_at")
+    event_time = event_time_for(day)
+    if fetched < event_time:
+        # NSE publishes a day's files after the close, so an earlier fetch means a wrong day, a stale or partial
+        # file under that date, or a skewed clock. Storing it would show a replay the close before it happened.
+        raise RegistrationError(
+            f"{kind.value} ({fmt.value}) for {day:%Y-%m-%d}: fetched_at {fetched.isoformat()} is earlier than "
+            f"the trading day's close {event_time.isoformat()}"
+        )
     if saved.is_revision:
         available_time, availability = fetched, "observed"
     else:
@@ -78,6 +90,6 @@ def register_file(
         "terms_status": "unreviewed",
     }
     added = events.add(
-        ITEM_KIND, key, event_time_for(day), available_time, payload, source=SOURCE
+        ITEM_KIND, key, event_time, available_time, payload, source=SOURCE
     )
     return RegisteredFile(key=key, available_time=available_time, availability=availability, added=added)

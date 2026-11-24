@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from datetime import date, datetime, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pytest
 
 from harness.sensors.nse_archive_store import SavedFile
 from harness.sensors.nse_catalog import FileFormat, FileKind, assumed_available_time, event_time_for
-from harness.sensors.nse_register import RegisteredFile, availability_for, register_file
+from harness.sensors.nse_register import RegisteredFile, RegistrationError, availability_for, register_file
 from harness.store import EventStore, make_session_factory
 
 DAY = date(2024, 6, 4)
@@ -130,3 +131,37 @@ def test_a_replay_clock_before_the_bound_cannot_see_a_backfilled_file(events):
     assert events.as_of(_utc(2024, 6, 5, 2, 29), kinds=["nse_file"]) == []
     seen = events.as_of(_utc(2024, 6, 5, 2, 30), kinds=["nse_file"])
     assert len(seen) == 1
+
+
+IST = ZoneInfo("Asia/Kolkata")
+
+
+def test_a_fetch_before_the_close_is_rejected_and_nothing_is_stored(events):
+    early = datetime(2024, 6, 4, 10, 0, tzinfo=IST)  # 10:00 IST, before the 15:30 IST close
+    with pytest.raises(RegistrationError) as excinfo:
+        _register(events, fetched_at=early)
+    message = str(excinfo.value)
+    assert "cash" in message and "old" in message and "2024-06-04" in message
+    assert events.count("nse_file") == 0
+
+
+def test_a_revision_fetched_before_the_close_is_rejected_and_nothing_is_stored(events):
+    early = datetime(2024, 6, 4, 10, 0, tzinfo=IST)
+    with pytest.raises(RegistrationError):
+        _register(events, _saved(is_revision=True), fetched_at=early)
+    assert events.count("nse_file") == 0
+
+
+def test_a_fetch_exactly_at_the_close_is_accepted_as_observed(events):
+    close = datetime(2024, 6, 4, 15, 30, tzinfo=IST)
+    result = _register(events, fetched_at=close)
+    assert result.added is True
+    assert result.availability == "observed"
+    assert result.available_time == event_time_for(DAY)
+
+
+def test_an_ist_aware_fetch_at_the_bound_is_observed_at_that_instant(events):
+    fetched = datetime(2024, 6, 5, 8, 0, tzinfo=IST)
+    result = _register(events, fetched_at=fetched)
+    assert result.availability == "observed"
+    assert result.available_time == fetched == BOUND
