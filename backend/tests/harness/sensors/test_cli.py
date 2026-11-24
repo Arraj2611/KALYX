@@ -8,11 +8,15 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 
 import pytest
+from sqlalchemy.exc import OperationalError
 
 from harness.sensors import nse_commands
+from harness.sensors.nse_archive_store import ArchiveStore, DayState
 from harness.sensors.nse_catalog import FileFormat, FileKind, formats_for, url_for
 from harness.sensors.nse_commands import main
 from harness.sensors.nse_fetch import Response
+from harness.store import make_session_factory
+from tests.harness.sensors.test_commands import revised_bytes
 from tests.harness.sensors.test_nse_archive import ALL_KINDS, ScriptedTransport, ist, not_found
 
 MON = date(2024, 7, 15)  # a Monday: the new format only
@@ -345,6 +349,82 @@ def test_a_database_that_is_not_sqlite_exits_2(tmp_path: Path, capsys):
 
     assert code == 2 and spy.calls == []
     assert capsys.readouterr().out.strip()
+
+
+# ---- storage errors ---------------------------------------------------------------------------------------------
+
+
+def assert_one_error_line(capsys) -> str:
+    """Exactly one plain error line on stdout, and no traceback anywhere."""
+    captured = capsys.readouterr()
+    lines = captured.out.strip().splitlines()
+    assert len(lines) == 1, captured.out
+    assert lines[0].startswith("error: ") and "rerun to resume" in lines[0]
+    lines[0].encode("ascii")
+    assert "Traceback" not in captured.out and captured.err == ""
+    return lines[0]
+
+
+def manifest_states(tmp_path: Path) -> dict[tuple[str, str], DayState]:
+    store = ArchiveStore(tmp_path / "root", make_session_factory("sqlite:///" + (tmp_path / "db" / "store.db").as_posix()))
+    return {(r.kind.value, r.fmt.value): r.state for r in store.rows(MON, MON)}
+
+
+@pytest.mark.parametrize(
+    ("blocked_kind", "expected_held"),
+    [("cash", {}), ("fno", {("cash", "new"): DayState.FETCHED})],
+    ids=["first-file", "after-a-file-was-fetched"],
+)
+def test_an_unwritable_archive_path_mid_run_exits_2_with_one_line(blocked_kind, expected_held, tmp_path: Path, capsys):
+    (tmp_path / "root").mkdir()
+    (tmp_path / "root" / blocked_kind).write_text("a regular file where a directory should be")
+
+    code = run(["backfill", "--from", "2024-07-15", "--to", "2024-07-15", FLAG], tmp_path, served(MON))
+
+    assert code == 2
+    assert_one_error_line(capsys)
+    assert manifest_states(tmp_path) == expected_held  # what was fetched before the failure is still recorded
+
+
+@pytest.fixture
+def locked_database(monkeypatch):
+    def save_file(self, kind, fmt, day, body):
+        raise OperationalError("INSERT INTO nse_manifest ...", {}, Exception("database is locked"))
+
+    monkeypatch.setattr(ArchiveStore, "save_file", save_file)
+
+
+def test_a_database_error_during_backfill_exits_2_with_one_line(locked_database, tmp_path: Path, capsys):
+    code = run(["backfill", "--from", "2024-07-15", "--to", "2024-07-15", FLAG], tmp_path, served(MON))
+
+    assert code == 2
+    assert "locked" in assert_one_error_line(capsys)
+
+
+def test_a_database_error_during_verify_exits_2_with_one_line(tmp_path: Path, monkeypatch, capsys):
+    assert run(["backfill", "--from", "2024-07-15", "--to", "2024-07-15", FLAG], tmp_path, served(MON)) == 0
+    capsys.readouterr()
+    transport = served(MON)
+    index = url_for(FileKind.INDEX_CLOSE, FileFormat.PLAIN, MON)
+    transport.serve(index, Response(200, revised_bytes(FileKind.INDEX_CLOSE, FileFormat.PLAIN, MON)))  # changed bytes
+    # verify records a revision with save_file: make that fail the way a locked database would
+    def save_file(self, kind, fmt, day, body):
+        raise OperationalError("INSERT INTO nse_manifest ...", {}, Exception("database is locked"))
+
+    monkeypatch.setattr(ArchiveStore, "save_file", save_file)
+
+    code = run(["verify", "--days", "2", FLAG], tmp_path, transport)
+
+    assert code == 2
+    assert "locked" in assert_one_error_line(capsys)
+    assert set(manifest_states(tmp_path).values()) == {DayState.FETCHED}  # the held files are untouched
+
+
+def test_a_database_error_during_live_check_exits_2_with_one_line(locked_database, tmp_path: Path, capsys):
+    code = run(["live-check", "--date", "2024-07-15", FLAG], tmp_path, served(MON))
+
+    assert code == 2
+    assert "locked" in assert_one_error_line(capsys)
 
 
 # ---- defaults and the data directory ----------------------------------------------------------------------------

@@ -395,7 +395,7 @@ def main(
 ) -> int:
     """Run one command. Tests inject ``transport``, ``clock`` and ``sleep``; a real run builds them here.
 
-    Exit codes: 0 done, 2 usage error or unusable input, 3 stopped by a refusal from the server, 130 interrupted.
+    Exit codes: 0 done, 2 usage, input or storage error, 3 stopped by a refusal from the server, 130 interrupted.
     """
     parser = _build_parser()
     try:
@@ -420,6 +420,13 @@ def main(
         return _run_command(args, root, db, transport, clock, sleep, today)
     except _UsageError as exc:
         _say(f"error: {exc}")
+        return EXIT_USAGE
+    except (OSError, SQLAlchemyError) as exc:
+        # storage failed mid-run (unwritable path, disk full, locked database): the manifest is consistent, so a
+        # wrapper gets one line and the usual code 2, and a rerun resumes. RefusedError (3) is not an OSError.
+        reason = getattr(exc, "orig", None) or exc
+        detail = _one_line(f"{type(reason).__name__}: {reason}")
+        _say(f"error: {detail}; everything fetched so far is recorded, rerun to resume")
         return EXIT_USAGE
     except KeyboardInterrupt:
         _say("interrupted: everything fetched so far is recorded, rerun the same command to resume")

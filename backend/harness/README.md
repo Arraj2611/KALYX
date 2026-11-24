@@ -146,14 +146,16 @@ python -m harness.sensors.nse_commands status [--from YYYY-MM-DD] [--to YYYY-MM-
 
 `--root` and `--db` override the default locations (which come from the package location, not the current directory).
 `backfill` and `daily` skip days already COMPLETE or NO_SESSION and resume from the manifest, so a stopped run can be
-repeated. `daily` is meant for the evening (after about 19:30 IST) and re-checks the last `--lookback-days` weekdays,
-so a missed evening is repaired by the next run. `verify` re-fetches the held files of the last N weekdays and records any
+repeated. `daily` is meant for the evening (after about 19:30 IST) and re-checks the weekdays
+within the last `--lookback-days` calendar days (default 7, so 5 or 6 weekdays), so a missed evening is repaired by the next run. `verify` re-fetches the held files of the last N weekdays and records any
 whose bytes changed as a revision (a new item, never an overwrite). `live-check` fetches one day into a temporary
 store that is deleted afterwards and prints one line per kind and format (outcome, bytes, sha256 prefix, state); it
 writes nothing under the default root. `status` reads the manifest only: it makes no request and never creates the
 root or the database (before the first run it says nothing has been fetched).
 
-Exit codes: 0 done, 2 usage error or unusable input, 3 stopped by a refusal, 130 interrupted.
+Exit codes: 0 done, 2 usage, input or storage error, 3 stopped by a refusal, 130 interrupted. A storage failure
+partway through a run (an unwritable path, a full disk, a locked database) prints one `error:` line and also exits 2;
+the manifest stays consistent and the same command resumes.
 
 **Why the flag.** Every command that makes a real request refuses to start without `--accept-unreviewed-terms`
 (exit 2, nothing created). NSE's terms for automated bulk download have not been reviewed and an address block is
