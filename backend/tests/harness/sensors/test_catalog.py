@@ -72,3 +72,19 @@ def test_weekdays_skip_weekends_and_include_both_ends():
         date(2024, 6, 11),
     ]
     assert list(weekdays(date(2024, 6, 8), date(2024, 6, 9))) == []
+
+
+def test_old_fno_url_for_a_september_2019_date():
+    day = date(2019, 9, 30)
+    assert url_for(FileKind.FNO, FileFormat.OLD, day) == (
+        "https://nsearchives.nseindia.com/content/historical/DERIVATIVES/2019/SEP/fo30SEP2019bhav.csv.zip"
+    )
+    assert filename_for(FileKind.FNO, FileFormat.OLD, day) == "fo30SEP2019bhav.csv.zip"
+
+
+def test_new_cash_url_for_a_march_2025_date():
+    day = date(2025, 3, 3)
+    assert url_for(FileKind.CASH, FileFormat.NEW, day) == (
+        "https://nsearchives.nseindia.com/content/cm/BhavCopy_NSE_CM_0_0_0_20250303_F_0000.csv.zip"
+    )
+    assert filename_for(FileKind.CASH, FileFormat.NEW, day) == "BhavCopy_NSE_CM_0_0_0_20250303_F_0000.csv.zip"
