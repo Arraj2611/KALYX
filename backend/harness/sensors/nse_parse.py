@@ -11,6 +11,7 @@ wall-clock reads: every time comes from the file or from the caller.
 from __future__ import annotations
 
 import csv
+import math
 import re
 from datetime import date
 from typing import Any
@@ -31,10 +32,10 @@ _MONTHS = {
     )
 }
 
-_INT_RE = re.compile(r"[+-]?\d+")
-_FLOAT_RE = re.compile(r"[+-]?(?:\d+\.?\d*|\.\d+)")
-_TITLE_DATE_RE = re.compile(r"\bas\s+on\s+([A-Za-z]{3})[A-Za-z]*\s+(\d{1,2})\s*,\s*(\d{4})\b")
-_INDEX_DATE_RE = re.compile(r"(\d{2})-(\d{2})-(\d{4})")
+_INT_RE = re.compile(r"[+-]?\d+", re.ASCII)
+_FLOAT_RE = re.compile(r"[+-]?(?:\d+\.?\d*|\.\d+)", re.ASCII)
+_TITLE_DATE_RE = re.compile(r"\bas\s+on\s+([A-Za-z]{3})[A-Za-z]*\s+(\d{1,2})\s*,\s*(\d{4})\b", re.ASCII)
+_INDEX_DATE_RE = re.compile(r"(\d{2})-(\d{2})-(\d{4})", re.ASCII)
 
 _PARTICIPANT_COLUMNS = (
     "future_index_long",
@@ -113,7 +114,10 @@ def _int(cell: str, *, filename: str, where: str) -> int:
     text = cell.strip()
     if not _INT_RE.fullmatch(text):
         raise ParseError(f"{filename}: {where}: {cell!r} is not a whole number")
-    return int(text)
+    try:
+        return int(text)
+    except ValueError as exc:  # e.g. more digits than int() will convert
+        raise ParseError(f"{filename}: {where}: {text[:20]!r}... cannot be read as a whole number") from exc
 
 
 def _optional_float(cell: str, *, filename: str, where: str) -> float | None:
@@ -122,7 +126,10 @@ def _optional_float(cell: str, *, filename: str, where: str) -> float | None:
         return None
     if not _FLOAT_RE.fullmatch(text):
         raise ParseError(f"{filename}: {where}: {cell!r} is not a number")
-    return float(text)
+    value = float(text)
+    if not math.isfinite(value):
+        raise ParseError(f"{filename}: {where}: {text[:20]!r}... is too large to be a finite number")
+    return value
 
 
 def parse_participant_oi(body: bytes, *, filename: str) -> dict:
@@ -142,6 +149,8 @@ def parse_participant_oi(body: bytes, *, filename: str) -> dict:
         raise ParseError(f"{filename}: impossible date in title row {title.strip()!r}") from exc
 
     rows = _rows(lines[1:])
+    if not rows:
+        raise ParseError(f"{filename}: no header row after the title row")
     header = tuple(_clean(cell) for cell in _trim_trailing_empty(rows[0]))
     if header != _PARTICIPANT_HEADER:
         raise ParseError(f"{filename}: unexpected header {','.join(header)!r}")
@@ -187,7 +196,7 @@ def parse_index_close(body: bytes, *, filename: str) -> dict:
     lines = _decode(body, filename).splitlines()
     rows = _rows(lines)
     if not rows:
-        raise ParseError(f"{filename}: empty file")
+        raise ParseError(f"{filename}: no header row (the file is empty or has only blank lines)")
     header = tuple(_clean(cell) for cell in _trim_trailing_empty(rows[0]))
     if header != _INDEX_HEADER:
         raise ParseError(f"{filename}: unexpected header {','.join(header)!r}")
@@ -206,8 +215,6 @@ def parse_index_close(body: bytes, *, filename: str) -> dict:
             raise ParseError(f"{filename}: index {name!r}: {len(cells)} cells, expected {len(_INDEX_HEADER)}")
         if not name:
             raise ParseError(f"{filename}: a data row has no index name")
-        if name in indices:
-            raise ParseError(f"{filename}: index {name!r} appears twice")
         row_date = _index_date(cells[1], filename=filename, name=name)
         if trading_date is None:
             trading_date = row_date
@@ -215,10 +222,19 @@ def parse_index_close(body: bytes, *, filename: str) -> dict:
             raise ParseError(
                 f"{filename}: index {name!r}: date {row_date:%Y-%m-%d} differs from {trading_date:%Y-%m-%d}"
             )
-        indices[name] = {
+        values = {
             field: _optional_float(cell, filename=filename, where=f"index {name!r}, column {field!r}")
             for field, cell in zip(_INDEX_FIELDS, cells[2:])
         }
+        if name in indices:
+            if indices[name] != values:
+                # Never overwrite silently: two different rows for one index cannot both be right.
+                raise ParseError(
+                    f"{filename}: index {name!r} appears twice with different values: "
+                    f"{indices[name]!r} vs {values!r}"
+                )
+            continue  # an identical repeat adds nothing; keep the first
+        indices[name] = values
     assert trading_date is not None  # at least one data row
     return {"trading_date": f"{trading_date:%Y-%m-%d}", "indices": indices}
 

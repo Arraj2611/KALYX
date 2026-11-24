@@ -245,12 +245,10 @@ def test_participant_oi_row_with_the_wrong_number_of_cells_raises():
         parse_participant_oi(text.encode(), filename="f.csv")
 
 
-def test_index_close_rejects_mixed_dates_duplicates_bad_dates_and_empty_data():
+def test_index_close_rejects_mixed_dates_bad_dates_and_empty_data():
     mixed = [INDEX_ROWS[0], INDEX_ROWS[1].replace("28-06-2024", "27-06-2024")]
     with pytest.raises(ParseError, match="date"):
         parse_index_close(_index(rows=mixed), filename="g.csv")
-    with pytest.raises(ParseError, match="Nifty 50"):
-        parse_index_close(_index(rows=[INDEX_ROWS[0], INDEX_ROWS[0]]), filename="g.csv")
     with pytest.raises(ParseError, match="date"):
         parse_index_close(_index(rows=[INDEX_ROWS[0].replace("28-06-2024", "2024-06-28")]), filename="g.csv")
     with pytest.raises(ParseError, match="no data rows"):
@@ -344,3 +342,64 @@ def test_register_parsed_refuses_the_wrong_kind_or_a_day_that_disagrees(events):
     with pytest.raises(ParseError, match="2024-06-03"):
         register_parsed(events, _registered(), FileKind.PARTICIPANT_OI, parsed, day=date(2024, 6, 4))
     assert events.count() == 0
+
+
+# ---- review round 1 ----------------------------------------------------------------------------------------------
+
+
+def test_an_identical_duplicate_index_row_is_kept_once_with_the_first_values():
+    parsed = parse_index_close(_index(rows=[INDEX_ROWS[0], INDEX_ROWS[1], INDEX_ROWS[0]]), filename="g.csv")
+    assert list(parsed["indices"]) == ["Nifty 50", "Nifty Next 50"]
+    assert parsed["indices"]["Nifty 50"]["close"] == 24010.6
+
+
+def test_a_differing_duplicate_index_row_raises_naming_file_index_and_both_rows():
+    other = INDEX_ROWS[0].replace("24010.6", "24999.9")
+    with pytest.raises(ParseError) as caught:
+        parse_index_close(_index(rows=[INDEX_ROWS[0], other]), filename="ind_close_all_28062024.csv")
+    message = str(caught.value)
+    assert "ind_close_all_28062024.csv" in message
+    assert "Nifty 50" in message
+    assert "24010.6" in message and "24999.9" in message
+
+
+def test_a_participant_file_with_a_title_and_a_commas_only_line_raises_parse_error():
+    body = (TITLE + "\r\n,,,,,,,,,,,,,,\r\n").encode()
+    with pytest.raises(ParseError, match="f.csv.*no header row"):
+        parse_participant_oi(body, filename="f.csv")
+
+
+@pytest.mark.parametrize("body", [b"\n\n  \n", b",,,,,\n", b"\xef\xbb\xbf\r\n"])
+def test_an_index_file_with_no_header_row_raises_parse_error(body):
+    with pytest.raises(ParseError, match="g.csv.*no header row"):
+        parse_index_close(body, filename="g.csv")
+
+
+def test_an_index_value_too_large_for_a_float_raises_parse_error():
+    row = f"Nifty 50,28-06-2024,{'1' * 400},24174,23985.8,24010.6,-33.9,-.14,1,1,22.85,4.14,1.25"
+    with pytest.raises(ParseError) as caught:
+        parse_index_close(_index(rows=[row]), filename="g.csv")
+    message = str(caught.value)
+    assert "g.csv" in message and "Nifty 50" in message and "open" in message
+
+
+def test_non_ascii_digits_are_rejected():
+    arabic = "١٢٣"  # Arabic-Indic 123
+    row = f"Nifty 50,28-06-2024,{arabic},24174,23985.8,24010.6,-33.9,-.14,1,1,22.85,4.14,1.25"
+    with pytest.raises(ParseError, match="Nifty 50"):
+        parse_index_close(_index(rows=[row]), filename="g.csv")
+
+    rows = {name: list(vals) for name, vals in PARTICIPANTS.items()}
+    rows["TOTAL"] = [sum(col) for col in zip(*PARTICIPANTS.values())]
+    rows["FII"][1] = arabic
+    with pytest.raises(ParseError, match="FII"):
+        parse_participant_oi(_participant(rows=rows), filename="f.csv")
+
+
+def test_a_participant_integer_too_large_for_int_raises_parse_error():
+    rows = {name: list(vals) for name, vals in PARTICIPANTS.items()}
+    rows["TOTAL"] = [sum(col) for col in zip(*PARTICIPANTS.values())]
+    rows["FII"][1] = "9" * 5000
+    with pytest.raises(ParseError) as caught:
+        parse_participant_oi(_participant(rows=rows), filename="f.csv")
+    assert "f.csv" in str(caught.value) and "FII" in str(caught.value)
