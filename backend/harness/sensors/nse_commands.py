@@ -8,29 +8,43 @@ URL; the manifest already holds everything fetched before it, so the next run re
 ``verify`` re-fetches files that are already held and records changed bytes as revisions. ``status`` reads the
 manifest only.
 
-No wall-clock reads: "today" is a parameter, and fetch times come from ``archive.clock``.
+No wall-clock reads in the commands: "today" is a parameter, and fetch times come from ``archive.clock``. ``main``
+is the command line: it builds the real transport, fetcher and stores, and reads the system clock once (a test
+passes its own clock). Run it from ``backend/`` as ``python -m harness.sensors.nse_commands <command> ...``.
 """
 
 from __future__ import annotations
 
+import argparse
 import hashlib
+import re
+import sys
+import tempfile
+import time
 from dataclasses import dataclass
 from datetime import date, timedelta
+from pathlib import Path
 from typing import Callable
 
+from sqlalchemy.exc import SQLAlchemyError
+
+from harness.clock import Clock, system_clock
 from harness.sensors.nse_archive import DayReport, DayStatus, NseArchive
-from harness.sensors.nse_archive_store import DayState, PayloadError
+from harness.sensors.nse_archive_store import ArchiveStore, DayState, PayloadError
 from harness.sensors.nse_catalog import (
+    IST,
     FileFormat,
     FileKind,
     event_time_for,
     filename_for,
+    formats_for,
     url_for,
     weekdays,
 )
-from harness.sensors.nse_fetch import Outcome, RefusedError
+from harness.sensors.nse_fetch import Fetcher, Outcome, RefusedError, Response, Transport, UrllibTransport
 from harness.sensors.nse_parse import ParseError, parse_index_close, parse_participant_oi, register_parsed
 from harness.sensors.nse_register import RegistrationError, register_file
+from harness.store import EventStore, make_session_factory
 
 _DECIDED = (DayStatus.COMPLETE, DayStatus.NO_SESSION)  # a day in one of these is not asked about again
 _PARSERS = {
@@ -94,9 +108,15 @@ def backfill(
     return _run(archive, weekdays(start, min(end, today)), today=today, progress=progress)
 
 
-def daily(archive: NseArchive, *, today: date, lookback_days: int = 7) -> RunSummary:
+def daily(
+    archive: NseArchive,
+    *,
+    today: date,
+    lookback_days: int = 7,
+    progress: Callable[[DayReport], None] | None = None,
+) -> RunSummary:
     """Catch up every undecided weekday from ``today - lookback_days`` through ``today``."""
-    return _run(archive, weekdays(today - timedelta(days=lookback_days), today), today=today, progress=None)
+    return _run(archive, weekdays(today - timedelta(days=lookback_days), today), today=today, progress=progress)
 
 
 def _run(archive: NseArchive, days, *, today: date, progress: Callable[[DayReport], None] | None) -> RunSummary:
@@ -236,3 +256,285 @@ def status(archive: NseArchive, start: date, end: date, *, today: date) -> Statu
         ]
         gaps.append((day, ", ".join(missing)))
     return StatusReport(start, end, counts, gaps)
+
+
+# ---- command line ------------------------------------------------------------------------------------------------
+
+EXIT_OK, EXIT_USAGE, EXIT_REFUSED, EXIT_INTERRUPTED = 0, 2, 3, 130
+
+_TERMS_NOTE = (
+    "refusing to make real requests: NSE's terms for automated downloads have not been reviewed and the address "
+    "may be blocked; rerun with --accept-unreviewed-terms to go ahead on that basis"
+)
+_REAL_REQUEST_COMMANDS = ("backfill", "daily", "verify", "live-check")
+_ISO_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
+def default_paths() -> tuple[Path, Path]:
+    """The archive root and the event-store file, resolved from this package's location and never from the cwd."""
+    backend = Path(__file__).resolve().parents[2]
+    return backend / "data" / "nse_archive", backend / "data" / "harness_store.db"
+
+
+class _UsageError(Exception):
+    """Input the command cannot use (a bad path, an unreadable database): printed, then exit code 2."""
+
+
+def _say(text: str) -> None:
+    print(text.encode("ascii", "replace").decode("ascii"))
+
+
+def _one_line(text: str, limit: int = 160) -> str:
+    flat = " ".join(text.split())
+    return flat if len(flat) <= limit else flat[: limit - 3] + "..."
+
+
+def _day_arg(text: str) -> date:
+    if not _ISO_DATE.fullmatch(text):
+        raise argparse.ArgumentTypeError(f"{text!r} is not a date, write it as YYYY-MM-DD")
+    try:
+        return date.fromisoformat(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a real calendar date") from None
+
+
+def _day_or_today_arg(text: str) -> date | str:
+    return "today" if text == "today" else _day_arg(text)
+
+
+def _count_arg(minimum: int) -> Callable[[str], int]:
+    def parse(text: str) -> int:
+        try:
+            value = int(text)
+        except ValueError:
+            raise argparse.ArgumentTypeError(f"{text!r} is not a whole number") from None
+        if value < minimum:
+            raise argparse.ArgumentTypeError(f"must be at least {minimum}")
+        return value
+
+    return parse
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    shared = argparse.ArgumentParser(add_help=False)
+    shared.add_argument("--root", type=Path, help="archive root (default: backend/data/nse_archive)")
+    shared.add_argument("--db", type=Path, help="event-store file (default: backend/data/harness_store.db)")
+    shared.add_argument(
+        "--accept-unreviewed-terms",
+        action="store_true",
+        help="required by every command that makes a real request: NSE's terms for automated downloads are unreviewed",
+    )
+    parser = argparse.ArgumentParser(
+        prog="python -m harness.sensors.nse_commands", description="Archive NSE's daily files."
+    )
+    commands = parser.add_subparsers(dest="command", required=True, metavar="command")
+
+    p = commands.add_parser("backfill", parents=[shared], help="fetch every weekday in a range not yet decided")
+    p.add_argument("--from", dest="start", type=_day_arg, required=True, metavar="YYYY-MM-DD")
+    p.add_argument("--to", type=_day_or_today_arg, default="today", metavar="YYYY-MM-DD|today")
+
+    p = commands.add_parser("daily", parents=[shared], help="catch up the undecided weekdays of the last week")
+    p.add_argument("--lookback-days", type=_count_arg(0), default=7, metavar="N")
+
+    p = commands.add_parser("verify", parents=[shared], help="re-fetch held files and record changed bytes")
+    p.add_argument("--days", type=_count_arg(1), required=True, metavar="N")
+
+    p = commands.add_parser("status", parents=[shared], help="coverage and gaps from the manifest; no requests")
+    p.add_argument("--from", dest="start", type=_day_arg, metavar="YYYY-MM-DD")
+    p.add_argument("--to", type=_day_or_today_arg, default="today", metavar="YYYY-MM-DD|today")
+
+    p = commands.add_parser(
+        "live-check", parents=[shared], help="fetch one day into a temporary store and show what came back"
+    )
+    p.add_argument("--date", type=_day_arg, required=True, metavar="YYYY-MM-DD")
+    return parser
+
+
+class _NoRequests:
+    """The transport behind ``status``: it reads the manifest only, so any request is a bug."""
+
+    def get(self, url: str) -> Response:
+        raise RuntimeError(f"status must not make requests (asked for {url})")
+
+
+def _sqlite_url(path: Path) -> str:
+    return "sqlite:///" + path.resolve().as_posix()
+
+
+def _open(root: Path, db: Path, transport: Transport, clock: Clock, sleep: Callable[[float], None]):
+    """Create the stores (and the database's directory) and return ``(archive, session_factory)``."""
+    if root.exists() and not root.is_dir():
+        raise _UsageError(f"--root {root} exists and is not a directory")
+    if db.is_dir():
+        raise _UsageError(f"--db {db} is a directory, not a database file")
+    try:
+        db.parent.mkdir(parents=True, exist_ok=True)
+        factory = make_session_factory(_sqlite_url(db))
+        store = ArchiveStore(root, factory)
+    except (OSError, SQLAlchemyError) as exc:
+        raise _UsageError(f"cannot open the event store at {db}: {_one_line(str(exc))}") from None
+    archive = NseArchive(
+        fetcher=Fetcher(transport, sleep=sleep), archive=store, events=EventStore(factory), clock=clock
+    )
+    return archive, factory
+
+
+def _dispose(factory) -> None:
+    try:
+        factory.kw["bind"].dispose()  # release the SQLite file (matters on Windows)
+    except Exception:  # best effort: the process is about to end anyway
+        pass
+
+
+def main(
+    argv: list[str] | None = None,
+    *,
+    transport: Transport | None = None,
+    clock: Clock | None = None,
+    sleep: Callable[[float], None] | None = None,
+) -> int:
+    """Run one command. Tests inject ``transport``, ``clock`` and ``sleep``; a real run builds them here.
+
+    Exit codes: 0 done, 2 usage error or unusable input, 3 stopped by a refusal from the server, 130 interrupted.
+    """
+    parser = _build_parser()
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:  # argparse exits 2 on a usage error and 0 after --help
+        return exc.code if isinstance(exc.code, int) else EXIT_USAGE
+
+    # First thing after parsing: no transport, directory or file exists before this passes.
+    if args.command in _REAL_REQUEST_COMMANDS and not args.accept_unreviewed_terms:
+        _say(_TERMS_NOTE)
+        return EXIT_USAGE
+
+    clock = clock or system_clock  # the one place the system clock is chosen
+    today = clock().astimezone(IST).date()
+    default_root, default_db = default_paths()
+    root, db = args.root or default_root, args.db or default_db
+    try:
+        if args.command == "status":
+            return _status_command(args, root, db, clock, today)
+        if args.command == "live-check":
+            return _live_check_command(args, transport, clock, sleep, today)
+        return _run_command(args, root, db, transport, clock, sleep, today)
+    except _UsageError as exc:
+        _say(f"error: {exc}")
+        return EXIT_USAGE
+    except KeyboardInterrupt:
+        _say("interrupted: everything fetched so far is recorded, rerun the same command to resume")
+        return EXIT_INTERRUPTED
+
+
+def _run_command(args, root: Path, db: Path, transport, clock: Clock, sleep, today: date) -> int:
+    if args.command == "backfill":
+        end = today if args.to == "today" else args.to
+        if args.start > end:
+            raise _UsageError(f"--from {args.start:%Y-%m-%d} is after --to {end:%Y-%m-%d}")
+    archive, factory = _open(root, db, transport or UrllibTransport(), clock, sleep or time.sleep)
+    try:
+        if args.command == "backfill":
+            return _report_run(backfill(archive, args.start, end, today=today, progress=_print_day))
+        if args.command == "daily":
+            return _report_run(daily(archive, today=today, lookback_days=args.lookback_days, progress=_print_day))
+        return _report_verify(verify(archive, today=today, days=args.days))
+    finally:
+        _dispose(factory)
+
+
+def _print_day(report: DayReport) -> None:
+    kinds = " ".join(f"{kind}={state}" for kind, state in report.kinds.items())
+    _say(f"{report.day:%Y-%m-%d} {report.status.value} ({kinds})")
+
+
+def _report_run(summary: RunSummary) -> int:
+    if summary.stopped_by_refusal:
+        _say(summary.message)
+    _say(
+        f"processed {summary.days_processed} day(s): complete={summary.complete} no_session={summary.no_session} "
+        f"partial={summary.partial} failed={summary.failed} pending={summary.pending}"
+    )
+    return EXIT_REFUSED if summary.stopped_by_refusal else EXIT_OK
+
+
+def _report_verify(result: VerifyResult) -> int:
+    for rev in result.revisions:
+        _say(f"revision {rev.kind} ({rev.fmt}) {rev.day:%Y-%m-%d}: {rev.old_sha256[:8]} -> {rev.new_sha256[:8]}")
+    for problem in result.problems:
+        _say(f"problem: {problem}")
+    _say(result.message)
+    return EXIT_REFUSED if result.stopped_by_refusal else EXIT_OK
+
+
+def _status_command(args, root: Path, db: Path, clock: Clock, today: date) -> int:
+    end = today if args.to == "today" else args.to
+    if args.start is not None and args.start > end:
+        raise _UsageError(f"--from {args.start:%Y-%m-%d} is after --to {end:%Y-%m-%d}")
+    if not db.is_file():  # status never creates the archive root or the database
+        _say(f"no archive found: nothing has been fetched yet (no database at {db})")
+        return EXIT_OK
+    archive, factory = _open(root, db, _NoRequests(), clock, time.sleep)
+    try:
+        start = args.start
+        if start is None:
+            held = archive.store.rows(date.min, end)
+            if not held:
+                _say(f"no archive found: the database at {db} holds no fetched or attempted files yet")
+                return EXIT_OK
+            start = held[0].day
+        report = status(archive, start, end, today=today)
+    finally:
+        _dispose(factory)
+    counts = " ".join(f"{name}={number}" for name, number in report.counts.items())
+    _say(f"{report.start:%Y-%m-%d} to {report.end:%Y-%m-%d}: {counts}")
+    for day, missing in report.gaps:
+        _say(f"gap {day:%Y-%m-%d}: {missing}")
+    return EXIT_OK
+
+
+def _live_check_command(args, transport, clock: Clock, sleep, today: date) -> int:
+    day = args.date
+    if day > today:
+        raise _UsageError(f"--date {day:%Y-%m-%d} is after today ({today:%Y-%m-%d}): nothing can be published yet")
+    transport = transport or UrllibTransport()
+    with tempfile.TemporaryDirectory(prefix="nse_live_check_") as scratch:
+        factory = make_session_factory()  # in memory: no event-store file to leave behind
+        archive = NseArchive(
+            fetcher=Fetcher(transport, sleep=sleep or time.sleep),
+            archive=ArchiveStore(Path(scratch) / "archive", factory),
+            events=EventStore(factory),
+            clock=clock,
+        )
+        try:
+            archive.fetch_day(day)
+            for kind in FileKind:
+                for fmt in formats_for(kind, day):
+                    _say(_live_line(archive, kind, fmt, day))
+        except RefusedError as exc:
+            _say(f"stopped: the archive refused the request while fetching {day:%Y-%m-%d}: {exc}")
+            return EXIT_REFUSED
+        finally:
+            _dispose(factory)
+    return EXIT_OK
+
+
+def _live_line(archive: NseArchive, kind: FileKind, fmt: FileFormat, day: date) -> str:
+    row = archive.store.get(kind, fmt, day)
+    head = f"{kind.value} ({fmt.value}) {day:%Y-%m-%d}"
+    if row is None:
+        return f"{head}: not requested, 0 bytes, sha256=-, state=none"
+    if row.state is DayState.FETCHED:
+        outcome, size, sha = "ok", Path(row.path).stat().st_size, (row.sha256 or "")[:8]
+    else:
+        if row.last_status == 404:
+            outcome = "not_found"
+        elif row.last_status == 200:
+            outcome = f"unusable ({_one_line(row.last_detail)})"
+        else:
+            outcome = f"transient ({_one_line(row.last_detail)})"
+        size, sha = 0, "-"
+    return f"{head}: {outcome}, {size} bytes, sha256={sha}, state={row.state.value}"
+
+
+if __name__ == "__main__":
+    sys.exit(main())

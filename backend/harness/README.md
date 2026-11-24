@@ -113,6 +113,81 @@ when a file cannot be read or is invalid; `metrics.json` is `{metric: {value, da
 The heartbeat check prints one line and exits 0 when the collector's last feed pass is recent enough, 1
 otherwise (missing, stale, corrupt or in the future). Three missed 15-minute passes (2700 s) is the default.
 
+## NSE archive sensor
+
+`harness/sensors/nse_*.py` archives NSE's daily end-of-day files for later replay (design:
+`docs/superpowers/specs/2026-11-24-nse-archive-sensor-design.md`). Raw bytes are kept untouched under
+`backend/data/nse_archive/{kind}/{YYYY}/`, each file is registered in the event store (`backend/data/harness_store.db`,
+kind `nse_file`), and the two small kinds are also parsed into compact items. `backend/data/` is gitignored and the files
+are private: never exposed through an API, never redistributed.
+
+The six file kinds (checked for the dates shown; 2019 is the start of the event-study scope):
+
+| Kind | Coverage |
+| --- | --- |
+| Cash bhavcopy, old format | 2019-01-02 to 2024-07-05 |
+| Cash bhavcopy, new (UDiFF) | 2024-06-28 onward |
+| F&O bhavcopy, old format | 2019-01-02 to 2024-07-05 |
+| F&O bhavcopy, new (UDiFF) | 2024-06-28 onward |
+| Participant open interest | 2019-01-02 onward |
+| All-indices close (incl. India VIX) | 2019-01-02 onward |
+
+Both formats exist for 2024-06-28 to 2024-07-05. A cash or F&O day counts as complete if either format is held.
+
+Commands, all from `backend/`:
+
+```
+python -m harness.sensors.nse_commands backfill --from 2019-01-01 [--to YYYY-MM-DD|today] --accept-unreviewed-terms
+python -m harness.sensors.nse_commands daily [--lookback-days 7] --accept-unreviewed-terms
+python -m harness.sensors.nse_commands verify --days N --accept-unreviewed-terms
+python -m harness.sensors.nse_commands live-check --date YYYY-MM-DD --accept-unreviewed-terms
+python -m harness.sensors.nse_commands status [--from YYYY-MM-DD] [--to YYYY-MM-DD|today]
+```
+
+`--root` and `--db` override the default locations (which come from the package location, not the current directory).
+`backfill` and `daily` skip days already COMPLETE or NO_SESSION and resume from the manifest, so a stopped run can be
+repeated. `daily` is meant for the evening (after about 19:30 IST) and re-checks the last `--lookback-days` weekdays,
+so a missed evening is repaired by the next run. `verify` re-fetches the held files of the last N weekdays and records any
+whose bytes changed as a revision (a new item, never an overwrite). `live-check` fetches one day into a temporary
+store that is deleted afterwards and prints one line per kind and format (outcome, bytes, sha256 prefix, state); it
+writes nothing under the default root. `status` reads the manifest only: it makes no request and never creates the
+root or the database (before the first run it says nothing has been fetched).
+
+Exit codes: 0 done, 2 usage error or unusable input, 3 stopped by a refusal, 130 interrupted.
+
+**Why the flag.** Every command that makes a real request refuses to start without `--accept-unreviewed-terms`
+(exit 2, nothing created). NSE's terms for automated bulk download have not been reviewed and an address block is
+possible, so the first live run is an explicit decision by the owner. The throttle is conservative: one request per
+second plus jitter, three attempts with backoff, and the run stops at the first refusal (HTTP 403 or 429 after the
+backoff), printing the date and URL. The manifest keeps everything fetched before it. A full backfill is about 11,000
+requests (roughly three hours) and can be run in pieces. The real backfill is the owner's run; nothing here has made
+one.
+
+**Availability rule.** A file's `event_time` is the trading day's close, 15:30 IST. Its `available_time` is the earlier of
+the real fetch time and an assumed bound of 08:00 IST on the next calendar day. If the fetch time wins the item is
+`observed`; if the bound wins (an old file fetched long afterwards) it is `assumed`, so a replay never sees a
+backfilled file before the morning after its day. The bound is a deliberately late guess, not a measured publication
+time, so results that depend on `assumed` availability must say so. A revision is always `observed` at the time it was
+seen.
+
+**Day statuses.** A 404 is only provisional: inside the 3-day grace window it stays pending and is asked again. Per
+weekday, `status` reports:
+
+- COMPLETE: every kind has a fetched file.
+- NO_SESSION: both small files are absent past the grace window (a holiday); nothing else was published.
+- PARTIAL: some kinds fetched, others absent or failed past the grace window.
+- FAILED: nothing fetched and a file keeps failing past the grace window (a gap, not a holiday).
+- PENDING: not decided yet; more fetching or more time is needed. Transient failures (5xx, timeouts) are never
+  NO_SESSION.
+
+What it does not do:
+
+- No live quotes: this is an end-of-day archive.
+- No cash or F&O normalising: those files are stored as raw bytes only; the parsers for them are H1.
+- No scheduling: nothing runs `daily` on a timer.
+- No holiday calendar: holidays are learned from 404 pairs.
+- The real backfill has not been run.
+
 ## Text storage (D12)
 
 The collector keeps the full text of fetched articles and filings in the `story_text` table
