@@ -307,6 +307,16 @@ class ArchiveStore:
                 if attempt == 2:  # a concurrent writer created the row first; the retry updates it
                     raise
 
+    def reopen(self, kind: FileKind, fmt: FileFormat, day: date, *, detail: str) -> None:
+        """Set an existing row back to PENDING without counting an attempt (a decision taken back, not a request)."""
+        with self._session_factory() as session:
+            row = self._find(session, kind, fmt, day)
+            if row is None:
+                return
+            row.state = DayState.PENDING.value
+            row.last_detail = detail
+            session.commit()
+
     def get(self, kind: FileKind, fmt: FileFormat, day: date) -> Optional[ManifestRow]:
         with self._session_factory() as session:
             row = self._find(session, kind, fmt, day)

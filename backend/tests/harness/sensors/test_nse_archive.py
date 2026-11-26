@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import hashlib
 from datetime import date, datetime, timezone
 from pathlib import Path
 
 import pytest
 
-from harness.sensors.nse_archive import DayReport, DayStatus, NseArchive
+from harness.sensors import nse_archive
+from harness.sensors.nse_archive import MAX_ATTEMPTS, DayReport, DayStatus, FileOutcome, NseArchive
 from harness.sensors.nse_archive_store import ArchiveStore, DayState
 from harness.sensors.nse_catalog import IST, SMALL_KINDS, FileFormat, FileKind, formats_for, url_for
 from harness.sensors.nse_fetch import Fetcher, RefusedError, Response
+from harness.sensors.nse_parse import ParseError
 from harness.store import EventStore, make_session_factory
 from tests.harness.sensors.test_archive_store import (
     CASH_NEW_ROW,
@@ -75,9 +78,10 @@ class TestClock:
 
     def __init__(self, now: datetime) -> None:
         self.now = now
+        self.queued: list[datetime] = []  # one-off reads returned before ``now`` (a clock that skews once)
 
     def __call__(self) -> datetime:
-        return self.now
+        return self.queued.pop(0) if self.queued else self.now
 
     def set(self, now: datetime) -> None:
         self.now = now
@@ -298,19 +302,42 @@ def test_a_failed_file_past_the_window_with_others_fetched_is_partial(rig: Rig):
     assert rig.archive.fetch_day(DAY).status is DayStatus.PARTIAL
 
 
-def test_a_fetch_before_the_days_close_is_failed_and_not_registered(rig: Rig):
-    rig.clock.set(ist(2024, 7, 15, 12, 0))  # before 15:30 IST on DAY
+def test_a_day_whose_close_is_after_the_clock_is_not_requested(rig: Rig):
+    rig.clock.set(ist(2024, 7, 15, 15, 29, 59))  # one second before 15:30 IST on DAY
     rig.transport.serve_ok(DAY)
+    seen: list[tuple] = []
+
+    report = rig.archive.fetch_day(DAY, on_file=lambda *args: seen.append(args))
+
+    assert rig.transport.calls == []
+    assert rig.store.rows(DAY, DAY) == []  # nothing recorded: the day is simply not asked yet
+    assert report.status is DayStatus.PENDING
+    assert set(report.kinds.values()) == {"pending"}
+    assert {outcome for _, _, outcome, _ in seen} == {FileOutcome.BEFORE_CLOSE}
+
+    rig.clock.set(ist(2024, 7, 15, 15, 30))  # at the close it is asked
+    assert rig.archive.fetch_day(DAY).status is DayStatus.COMPLETE
+    assert len(rig.transport.calls) == 4
+
+
+def test_a_fetch_whose_clock_reads_before_the_close_afterwards_is_failed_and_not_registered(rig: Rig):
+    """The register-time guard stays: a clock that steps back during the request (skew) never stamps a file early."""
+    rig.clock.set(ist(2024, 7, 15, 16, 0))  # after the close: the pre-request check passes
+    rig.transport.serve_ok(DAY)
+    real_get = rig.transport.get
+
+    def skewed_get(url: str) -> Response:
+        rig.clock.queued.append(ist(2024, 7, 15, 12, 0))  # the next read, right after the request, is skewed back
+        return real_get(url)
+
+    rig.transport.get = skewed_get  # type: ignore[method-assign]
 
     report = rig.archive.fetch_day(DAY)
 
     assert set(report.kinds.values()) == {"failed"}
-    assert report.status is DayStatus.PENDING
     assert count(rig, "nse_file") == 0
     assert count(rig, "participant_oi") == 0
-    assert count(rig, "index_close") == 0
-    detail = rig.store.get(FileKind.CASH, FileFormat.NEW, DAY).last_detail
-    assert "close" in detail
+    assert "close" in rig.store.get(FileKind.CASH, FileFormat.NEW, DAY).last_detail
 
 
 def test_a_parse_failure_keeps_the_file_marks_failed_and_registers_no_parsed_item(rig: Rig):
@@ -444,10 +471,17 @@ def test_fetched_at_is_read_after_each_fetch(tmp_path: Path):
 
 
 def test_a_pre_close_fetch_leaves_nothing_behind_and_the_real_file_registers_cleanly_later(rig: Rig):
-    rig.clock.set(ist(2024, 7, 15, 12, 0))  # before the 15:30 IST close
+    rig.clock.set(ist(2024, 7, 15, 16, 0))  # after the close, but the clock steps back during each request
     rig.transport.serve_ok(DAY)
+    real_get = rig.transport.get
 
+    def skewed_get(url: str) -> Response:
+        rig.clock.queued.append(ist(2024, 7, 15, 12, 0))
+        return real_get(url)
+
+    rig.transport.get = skewed_get  # type: ignore[method-assign]
     first = rig.archive.fetch_day(DAY)
+    rig.transport.get = real_get  # type: ignore[method-assign]
 
     assert set(first.kinds.values()) == {"failed"}
     detail = rig.store.get(FileKind.CASH, FileFormat.NEW, DAY).last_detail
@@ -507,3 +541,162 @@ def test_one_kind_fetched_and_one_failed_past_the_window_is_partial(rig: Rig):
     mark_all(rig, DayState.FETCHED, [FileKind.CASH])
     mark_all(rig, DayState.FAILED, [FileKind.FNO])
     assert rig.archive.day_status(DAY, LATE) is DayStatus.PARTIAL
+
+
+# ---- per-file outcomes -------------------------------------------------------------------------------------------
+
+PAST = ist(2024, 7, 25, 9, 0)  # long past the grace window for DAY
+FAR = datetime(9999, 12, 31, tzinfo=timezone.utc)
+OI_URL = url_for(FileKind.PARTICIPANT_OI, FileFormat.PLAIN, DAY)
+
+
+def test_each_file_outcome_is_reported_to_the_observer(rig: Rig):
+    rig.clock.set(PAST)
+    rig.transport.serve_ok(DAY, FileKind.CASH)
+    rig.transport.serve(url_for(FileKind.FNO, FileFormat.NEW, DAY), Response(503, b""))
+    rig.transport.serve(OI_URL, not_found())
+    rig.transport.serve(url_for(FileKind.INDEX_CLOSE, FileFormat.PLAIN, DAY), Response(200, b"<html></html>"))
+    seen: list[tuple] = []
+
+    rig.archive.fetch_day(DAY, on_file=lambda kind, fmt, outcome, detail: seen.append((kind, outcome, detail)))
+
+    assert [(kind, outcome) for kind, outcome, _ in seen] == [
+        (FileKind.CASH, FileOutcome.FETCHED),
+        (FileKind.FNO, FileOutcome.TRANSIENT),
+        (FileKind.PARTICIPANT_OI, FileOutcome.NOT_FOUND),
+        (FileKind.INDEX_CLOSE, FileOutcome.INVALID),
+    ]
+    assert "503" in seen[1][2] and url_for(FileKind.FNO, FileFormat.NEW, DAY) in seen[1][2]
+
+    seen.clear()
+    rig.archive.fetch_day(DAY, on_file=lambda kind, fmt, outcome, detail: seen.append((kind, outcome, detail)))
+    assert seen[0][:2] == (FileKind.CASH, FileOutcome.HELD)
+
+
+# ---- a held file that failed parsing is re-parsed from disk, not downloaded again ---------------------------------
+
+
+def broken_parser(body: bytes, *, filename: str) -> dict:
+    raise ParseError(f"{filename}: the parser is broken")
+
+
+def fail_parsing_once(rig: Rig, monkeypatch) -> None:
+    """Fetch DAY (07:30 IST the morning after: observed) with a broken participant OI parser, then fix the parser."""
+    monkeypatch.setitem(nse_archive._PARSERS, FileKind.PARTICIPANT_OI, broken_parser)
+    rig.transport.serve_ok(DAY)
+    rig.archive.fetch_day(DAY)
+    monkeypatch.undo()
+    rig.transport.calls.clear()
+
+
+def test_a_parse_failure_records_the_held_files_hash_and_path(rig: Rig, monkeypatch):
+    fail_parsing_once(rig, monkeypatch)
+
+    row = rig.store.get(FileKind.PARTICIPANT_OI, FileFormat.PLAIN, DAY)
+    assert row.state is DayState.FAILED
+    assert row.sha256 == hashlib.sha256(payload(FileKind.PARTICIPANT_OI, FileFormat.PLAIN, DAY)).hexdigest()
+    assert Path(row.path).is_file()
+
+
+def test_a_held_file_that_failed_parsing_is_re_parsed_from_disk_with_the_file_items_times(rig: Rig, monkeypatch):
+    fail_parsing_once(rig, monkeypatch)
+    file_item = rig.events.latest("nse_file", FAR, key_prefix="participant_oi|")
+    rig.clock.set(PAST)  # the re-parse happens long after the file was fetched
+    seen: list[tuple] = []
+
+    report = rig.archive.fetch_day(DAY, on_file=lambda *args: seen.append(args[:3]))
+
+    assert rig.transport.calls == []  # no request: the held bytes are parsed again
+    assert report.status is DayStatus.COMPLETE
+    [item] = rig.events.as_of(FAR, kinds=["participant_oi"])
+    # point in time: the parsed item is never available earlier (or later) than the stored file item says
+    assert item.available_time == file_item.available_time == ist(2024, 7, 16, 7, 30)
+    assert item.payload["file_key"] == file_item.key
+    assert (FileKind.PARTICIPANT_OI, FileFormat.PLAIN, FileOutcome.REPARSED) in seen
+    assert rig.state(FileKind.PARTICIPANT_OI, FileFormat.PLAIN) is DayState.FETCHED
+    assert count(rig, "nse_file") == 4
+
+
+def test_a_re_parse_that_still_fails_makes_no_request_and_is_never_capped(rig: Rig, monkeypatch):
+    monkeypatch.setitem(nse_archive._PARSERS, FileKind.PARTICIPANT_OI, broken_parser)
+    rig.transport.serve_ok(DAY)
+    rig.archive.fetch_day(DAY)
+    rig.clock.set(PAST)
+    rig.transport.calls.clear()
+
+    for _ in range(MAX_ATTEMPTS + 1):
+        report = rig.archive.fetch_day(DAY)
+
+    assert rig.transport.calls == []
+    assert report.status is DayStatus.PARTIAL
+    assert rig.state(FileKind.PARTICIPANT_OI, FileFormat.PLAIN) is DayState.FAILED
+    monkeypatch.undo()
+    assert rig.archive.fetch_day(DAY).status is DayStatus.COMPLETE  # still re-parsed, past any attempt cap
+    assert rig.transport.calls == []
+
+
+@pytest.mark.parametrize("damage", ["missing", "changed"])
+def test_a_missing_or_changed_held_file_falls_back_to_fetching(rig: Rig, monkeypatch, damage: str):
+    fail_parsing_once(rig, monkeypatch)
+    path = Path(rig.store.get(FileKind.PARTICIPANT_OI, FileFormat.PLAIN, DAY).path)
+    if damage == "missing":
+        path.unlink()
+    else:
+        path.write_bytes(b"not the bytes that were hashed")
+
+    rig.archive.fetch_day(DAY)
+
+    assert rig.transport.calls == [OI_URL]
+    assert rig.state(FileKind.PARTICIPANT_OI, FileFormat.PLAIN) is DayState.FETCHED
+    assert count(rig, "participant_oi") == 1
+
+
+# ---- the attempts cap --------------------------------------------------------------------------------------------
+
+
+def test_a_failed_row_without_a_held_file_past_the_window_is_skipped_once_attempts_reach_the_cap(rig: Rig):
+    rig.clock.set(PAST)
+    rig.transport.serve_ok(DAY, FileKind.CASH, FileKind.FNO, FileKind.INDEX_CLOSE)
+    rig.transport.serve(OI_URL, Response(200, b"<html>maintenance</html>"))
+    for _ in range(MAX_ATTEMPTS):
+        rig.archive.fetch_day(DAY)
+    assert rig.transport.calls.count(OI_URL) == MAX_ATTEMPTS
+    rig.transport.calls.clear()
+    seen: list[tuple] = []
+
+    report = rig.archive.fetch_day(DAY, on_file=lambda *args: seen.append(args[:3]))
+
+    assert rig.transport.calls == []
+    assert (FileKind.PARTICIPANT_OI, FileFormat.PLAIN, FileOutcome.CAPPED) in seen
+    assert report.status is DayStatus.PARTIAL  # still a gap, never a holiday
+    assert rig.archive.is_capped(rig.store.get(FileKind.PARTICIPANT_OI, FileFormat.PLAIN, DAY), PAST.date())
+
+    rig.archive.fetch_day(DAY, retry_failed=True)
+    assert rig.transport.calls == [OI_URL]
+
+
+def test_an_absent_row_past_the_window_is_capped_too(rig: Rig):
+    rig.clock.set(PAST)
+    rig.transport.serve_ok(DAY, FileKind.CASH, FileKind.FNO, FileKind.INDEX_CLOSE)
+    rig.transport.serve(OI_URL, not_found())
+    for _ in range(MAX_ATTEMPTS + 2):
+        rig.archive.fetch_day(DAY)
+
+    assert rig.transport.calls.count(OI_URL) == MAX_ATTEMPTS
+    assert rig.state(FileKind.PARTICIPANT_OI, FileFormat.PLAIN) is DayState.ABSENT
+
+
+def test_pending_rows_and_rows_inside_the_window_are_never_capped(rig: Rig):
+    rig.clock.set(PAST)
+    for _ in range(MAX_ATTEMPTS * 2):  # many transient failures: still pending, still retried
+        rig.store.mark(FileKind.PARTICIPANT_OI, FileFormat.PLAIN, DAY, DayState.PENDING, status=503)
+    rig.transport.serve_ok(DAY)
+    rig.archive.fetch_day(DAY)
+    assert OI_URL in rig.transport.calls
+
+    recent = date(2024, 7, 24)  # inside the window on PAST's date
+    for _ in range(MAX_ATTEMPTS * 2):
+        rig.store.mark(FileKind.CASH, FileFormat.NEW, recent, DayState.FAILED, status=200, detail="html")
+    rig.transport.serve_ok(recent)
+    rig.archive.fetch_day(recent)
+    assert url_for(FileKind.CASH, FileFormat.NEW, recent) in rig.transport.calls

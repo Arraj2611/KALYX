@@ -8,10 +8,13 @@ from pathlib import Path
 
 import pytest
 
-from harness.sensors.nse_archive import DayReport, DayStatus
+from harness.sensors.nse_archive import MAX_ATTEMPTS, DayReport, DayStatus
 from harness.sensors.nse_archive_store import DayState
 from harness.sensors.nse_catalog import FileFormat, FileKind, formats_for, url_for
 from harness.sensors.nse_commands import (
+    DEFAULT_MAX_NO_SESSION_STREAK,
+    MAX_CONSECUTIVE_FAILURES,
+    MAX_FORMAT_FAILURE_DAYS,
     Revision,
     RunSummary,
     StatusReport,
@@ -481,7 +484,7 @@ def test_status_does_not_count_a_holiday_as_a_gap_and_ignores_days_after_today(r
 # ---- dates after today are never requested ----------------------------------------------------------------------
 
 
-def test_backfill_never_requests_a_date_after_today_and_still_asks_about_today(rig: Rig):
+def test_backfill_never_requests_a_date_after_today_nor_today_before_its_close(rig: Rig):
     for day in (MON, TUE, WED):
         rig.transport.serve_ok(day)
     for url in urls(TODAY):  # today's files are not published yet: 404 inside the grace window
@@ -489,13 +492,15 @@ def test_backfill_never_requests_a_date_after_today_and_still_asks_about_today(r
 
     summary = backfill(rig.archive, MON, date(2024, 8, 18), today=TODAY)  # the end is a month in the future
 
-    assert sorted(rig.transport.calls) == sorted(urls(MON) + urls(TUE) + urls(WED) + urls(TODAY))
-    assert rig.store.rows(date(2024, 7, 19), date(2024, 12, 31)) == []  # no manifest rows for future dates
+    # the clock reads 07:30 IST today: today's close is still ahead, so today is not asked
+    assert sorted(rig.transport.calls) == sorted(urls(MON) + urls(TUE) + urls(WED))
+    assert rig.store.rows(date(2024, 7, 18), date(2024, 12, 31)) == []  # no manifest rows for today or later
     assert summary.days_processed == 4 and summary.complete == 3 and summary.pending == 1
     assert rig.archive.day_status(TODAY, TODAY) is DayStatus.PENDING
 
+    rig.clock.set(ist(2024, 7, 18, 20, 0))  # the evening: today is asked, and only today
     rig.transport.calls.clear()
-    backfill(rig.archive, MON, date(2024, 8, 18), today=TODAY)  # today is still undecided: asked again, only today
+    backfill(rig.archive, MON, date(2024, 8, 18), today=TODAY)
     assert sorted(rig.transport.calls) == sorted(urls(TODAY))
 
 
@@ -524,3 +529,249 @@ def test_daily_never_requests_a_date_after_today(rig: Rig):
     assert sorted(rig.transport.calls) == sorted(urls(TUE))
     assert summary.complete == 1
     assert rig.store.rows(WED, date(2024, 12, 31)) == []
+
+
+# ---- circuit breakers --------------------------------------------------------------------------------------------
+
+JULY = [date(2024, 7, d) for d in (8, 9, 10, 11, 12)]  # a full week, past the grace window on TODAY
+
+
+def serve_status(rig: Rig, day: date, status_code: int, *kinds: FileKind) -> None:
+    for url in urls(day, *kinds):
+        rig.transport.serve(url, Response(status_code, b""))
+
+
+def unparseable_index(day: date) -> bytes:
+    """Passes validation (the header is right) but does not parse (a value is not a number)."""
+    return payload(FileKind.INDEX_CLOSE, FileFormat.PLAIN, day).replace(b"24010.6", b"abc")
+
+
+def distinct_calls(rig: Rig) -> list[str]:
+    return list(dict.fromkeys(rig.transport.calls))
+
+
+def test_the_thresholds_are_the_agreed_numbers():
+    assert (MAX_CONSECUTIVE_FAILURES, MAX_FORMAT_FAILURE_DAYS, DEFAULT_MAX_NO_SESSION_STREAK, MAX_ATTEMPTS) == (
+        10, 5, 4, 5,
+    )
+
+
+def test_the_run_stops_after_ten_failed_files_in_a_row(rig: Rig):
+    serve_html(rig, JULY[0])  # a payload failure counts like a transient one
+    for day in JULY[1:]:
+        serve_status(rig, day, 503)
+
+    summary = backfill(rig.archive, JULY[0], JULY[-1], today=TODAY)
+
+    assert summary.stopped_by_breaker and not summary.stopped_by_refusal
+    assert str(MAX_CONSECUTIVE_FAILURES) in summary.message and len(summary.message.splitlines()) == 1
+    assert distinct_calls(rig) == (urls(JULY[0]) + urls(JULY[1]) + urls(JULY[2]))[:MAX_CONSECUTIVE_FAILURES]
+    assert rig.archive.day_status(JULY[1], TODAY) is DayStatus.PENDING  # transient: never no_session
+
+
+def test_a_successful_file_in_between_resets_the_failure_count(rig: Rig):
+    for day in JULY[:4]:
+        serve_status(rig, day, 503)
+    rig.transport.serve_ok(JULY[2], FileKind.FNO)  # the tenth file succeeds: 9 failures, 1 success, 6 failures
+
+    summary = backfill(rig.archive, JULY[0], JULY[3], today=TODAY)
+
+    assert not summary.stopped_by_breaker
+    assert len(distinct_calls(rig)) == 16
+
+
+def test_a_404_neither_counts_nor_resets_the_failure_count(rig: Rig):
+    serve_status(rig, JULY[0], 503)  # 4 failures
+    serve_missing(rig, JULY[1])  # a holiday: neutral
+    serve_status(rig, JULY[2], 503)  # 8
+    serve_status(rig, JULY[3], 503)  # the tenth failure is this day's second file
+    rig.transport.serve_ok(JULY[4])
+
+    summary = backfill(rig.archive, JULY[0], JULY[4], today=TODAY)
+
+    assert summary.stopped_by_breaker
+    assert distinct_calls(rig)[-1] == url_for(FileKind.FNO, FileFormat.NEW, JULY[3])
+    assert not set(urls(JULY[4])) & set(rig.transport.calls)
+
+
+def test_one_kind_failing_to_parse_on_five_days_in_a_row_stops_the_run(rig: Rig):
+    days = JULY + [MON]
+    for day in days:
+        rig.transport.serve_ok(day)
+        rig.transport.serve(url_for(FileKind.INDEX_CLOSE, FileFormat.PLAIN, day), Response(200, unparseable_index(day)))
+
+    summary = backfill(rig.archive, days[0], days[-1], today=TODAY)
+
+    assert summary.stopped_by_breaker
+    assert "index_close" in summary.message and str(MAX_FORMAT_FAILURE_DAYS) in summary.message
+    assert not set(urls(MON)) & set(rig.transport.calls)  # stopped before the sixth day
+
+
+def test_a_success_of_that_kind_resets_its_parse_failure_count(rig: Rig):
+    days = JULY + [MON]
+    for i, day in enumerate(days):
+        rig.transport.serve_ok(day)
+        if i != 2:  # 2 failures, a good file, 3 failures
+            rig.transport.serve(
+                url_for(FileKind.INDEX_CLOSE, FileFormat.PLAIN, day), Response(200, unparseable_index(day))
+            )
+
+    summary = backfill(rig.archive, days[0], days[-1], today=TODAY)
+
+    assert not summary.stopped_by_breaker
+    assert summary.days_processed == 6
+
+
+def test_daily_has_the_same_breaker(rig: Rig):
+    for day in JULY + [MON, TUE, WED]:
+        serve_status(rig, day, 503)
+
+    summary = daily(rig.archive, today=WED, lookback_days=10)
+
+    assert summary.stopped_by_breaker
+    assert len(distinct_calls(rig)) == MAX_CONSECUTIVE_FAILURES
+
+
+def test_verify_stops_after_ten_failed_re_checks_in_a_row(rig: Rig):
+    seeded(rig)
+    for day in (MON, TUE, WED):
+        serve_status(rig, day, 503)
+
+    result = verify(rig.archive, today=WED, days=3)
+
+    assert result.stopped_by_breaker and not result.stopped_by_refusal
+    assert len(distinct_calls(rig)) == MAX_CONSECUTIVE_FAILURES
+    assert str(MAX_CONSECUTIVE_FAILURES) in result.message
+
+
+# ---- a blanket 404 must not turn history into holidays -----------------------------------------------------------
+
+
+def test_more_than_four_new_no_session_days_in_a_row_stop_the_run_and_stay_unsettled(rig: Rig):
+    for day in JULY:
+        serve_missing(rig, day)
+    rig.transport.serve_ok(MON)
+
+    summary = backfill(rig.archive, JULY[0], MON, today=TODAY)
+
+    assert summary.stopped_by_breaker
+    assert "no_session" in summary.message and len(summary.message.splitlines()) == 1
+    assert summary.no_session == 0 and summary.pending == 5
+    assert not set(urls(MON)) & set(rig.transport.calls)
+    for day in JULY:
+        assert rig.archive.day_status(day, TODAY) is DayStatus.PENDING  # not settled as holidays
+    report = status(rig.archive, JULY[0], JULY[-1], today=TODAY)
+    assert report.counts["no_session"] == 0 and [day for day, _ in report.gaps] == JULY
+
+    rig.transport.calls.clear()
+    backfill(rig.archive, JULY[0], JULY[-1], today=TODAY)  # the next ordinary run asks them again
+    assert sorted(distinct_calls(rig)) == sorted(url for day in JULY for url in urls(day))
+
+
+def test_a_longer_no_session_streak_is_accepted_when_allowed(rig: Rig):
+    for day in JULY:
+        serve_missing(rig, day)
+
+    summary = backfill(rig.archive, JULY[0], JULY[-1], today=TODAY, max_no_session_streak=5)
+
+    assert not summary.stopped_by_breaker and summary.no_session == 5
+    assert all(rig.archive.day_status(day, TODAY) is DayStatus.NO_SESSION for day in JULY)
+
+
+def test_a_day_with_a_held_file_resets_the_no_session_streak(rig: Rig):
+    rig.transport.serve_ok(JULY[3])
+    backfill(rig.archive, JULY[3], JULY[3], today=TODAY)  # already complete: skipped below, but it is held
+    serve_missing(rig, JULY[0])
+    rig.transport.serve_ok(JULY[1])  # processed in the run and held
+    serve_missing(rig, JULY[2])
+    serve_missing(rig, JULY[4])
+
+    summary = backfill(rig.archive, JULY[0], JULY[4], today=TODAY, max_no_session_streak=1)
+
+    assert not summary.stopped_by_breaker and summary.no_session == 3
+
+
+def test_recheck_no_session_asks_settled_holidays_again(rig: Rig):
+    serve_missing(rig, MON)
+    backfill(rig.archive, MON, MON, today=TODAY)
+    assert rig.archive.day_status(MON, TODAY) is DayStatus.NO_SESSION
+    rig.transport.serve_ok(MON)  # it was a trading day after all
+    rig.transport.calls.clear()
+
+    assert backfill(rig.archive, MON, MON, today=TODAY).days_processed == 0
+    assert rig.transport.calls == []
+
+    summary = backfill(rig.archive, MON, MON, today=TODAY, recheck_no_session=True)
+
+    assert sorted(rig.transport.calls) == sorted(urls(MON))
+    assert summary.complete == 1
+
+
+# ---- the attempts cap in a run, and in status --------------------------------------------------------------------
+
+
+def test_capped_rows_are_skipped_unless_retry_failed_and_still_show_in_status(rig: Rig):
+    oi = url_for(FileKind.PARTICIPANT_OI, FileFormat.PLAIN, MON)
+    rig.transport.serve_ok(MON, FileKind.CASH, FileKind.FNO, FileKind.INDEX_CLOSE)
+    rig.transport.serve(oi, Response(200, b"<html>maintenance</html>"))
+    for _ in range(MAX_ATTEMPTS):
+        backfill(rig.archive, MON, MON, today=TODAY)
+    rig.transport.calls.clear()
+
+    backfill(rig.archive, MON, MON, today=TODAY)
+    daily(rig.archive, today=MON, lookback_days=0)
+
+    assert oi not in rig.transport.calls
+    report = status(rig.archive, MON, MON, today=TODAY)
+    assert report.counts["partial"] == 1
+    assert report.gaps == [(MON, f"participant_oi=failed (gave up after {MAX_ATTEMPTS} attempts; --retry-failed asks again)")]
+
+    rig.transport.calls.clear()
+    backfill(rig.archive, MON, MON, today=TODAY, retry_failed=True)
+    assert rig.transport.calls == [oi]
+
+
+# ---- weekend sessions --------------------------------------------------------------------------------------------
+
+
+def test_backfill_status_and_verify_include_the_weekend_sessions(tmp_path: Path):
+    fri, sat, mon = date(2024, 1, 19), date(2024, 1, 20), date(2024, 1, 22)  # 2024-01-20 is a listed session
+    later = date(2024, 1, 25)
+    rig = Rig(tmp_path, ist(2024, 1, 25, 9, 0))
+    for day in (fri, sat, mon):
+        rig.transport.serve_ok(day)
+
+    summary = backfill(rig.archive, fri, mon, today=later)
+
+    assert sorted(rig.transport.calls) == sorted(urls(fri) + urls(sat) + urls(mon))
+    assert summary.complete == 3
+    assert status(rig.archive, fri, mon, today=later).counts["complete"] == 3
+    rig.transport.calls.clear()
+    verify(rig.archive, today=mon, days=2)
+    assert sorted(rig.transport.calls) == sorted(urls(sat) + urls(mon))
+
+
+def test_daily_includes_a_weekend_session(tmp_path: Path):
+    sat = date(2024, 1, 20)
+    rig = Rig(tmp_path, ist(2024, 1, 20, 20, 0))
+    rig.transport.serve_ok(sat)
+
+    summary = daily(rig.archive, today=sat, lookback_days=0)
+
+    assert sorted(rig.transport.calls) == sorted(urls(sat)) and summary.complete == 1
+
+
+def test_a_listed_weekend_session_that_404s_next_to_a_holiday_does_not_trip_the_streak(tmp_path: Path):
+    # Diwali 2019: the listed Sunday 2019-10-27 (muhurat) and the Monday holiday after it both 404 here
+    rig = Rig(tmp_path, ist(2019, 11, 5, 9, 0))
+    holidays = (date(2019, 10, 27), date(2019, 10, 28))
+    for day in (date(2019, 10, d) for d in range(21, 32)):
+        if day in holidays:
+            serve_missing(rig, day)
+        elif day.weekday() < 5:
+            rig.transport.serve_ok(day)
+
+    summary = backfill(rig.archive, date(2019, 10, 21), date(2019, 10, 31), today=date(2019, 11, 5))
+
+    assert not summary.stopped_by_breaker
+    assert summary.no_session == 2 and summary.complete == 8

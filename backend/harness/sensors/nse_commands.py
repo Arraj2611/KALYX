@@ -1,9 +1,20 @@
 """Commands over NseArchive: backfill a range, catch up daily, verify held files, report status.
 
 ``backfill`` and ``daily`` re-process a day while its status is PENDING, PARTIAL or FAILED and leave COMPLETE and
-NO_SESSION days alone (a holiday costs several requests to re-ask, and a decided day does not change). A refusal
-from the server (a ``RefusedError`` out of the fetcher) ends the run: the summary says so and names the date and
-URL; the manifest already holds everything fetched before it, so the next run resumes where this one stopped.
+NO_SESSION days alone (a holiday costs several requests to re-ask, and a decided day does not change);
+``recheck_no_session`` asks NO_SESSION days again. The days iterated are the weekdays plus the catalog's
+EXTRA_SESSIONS. A refusal from the server (a ``RefusedError`` out of the fetcher) ends the run: the summary says so
+and names the date and URL; the manifest already holds everything fetched before it, so the next run resumes where
+this one stopped.
+
+Circuit breakers (backfill, daily and verify) also end a run, with a one-line message:
+- ``MAX_CONSECUTIVE_FAILURES`` failed files (transient, invalid, unparseable, unregistrable) with no fetched or held
+  file in between; a 404 neither counts nor resets;
+- one (kind, format) failing validation or parsing on ``MAX_FORMAT_FAILURE_DAYS`` days in a row (a success of that
+  kind and format resets it);
+- more than ``max_no_session_streak`` newly resolved NO_SESSION days in a row (backfill and daily; any day with a
+  held file resets it). The days of that streak are put back to pending, so a blanket 404 never settles history as
+  holidays: the next ordinary run asks them again.
 
 ``verify`` re-fetches files that are already held and records changed bytes as revisions. ``status`` reads the
 manifest only.
@@ -29,7 +40,7 @@ from typing import Callable
 from sqlalchemy.exc import SQLAlchemyError
 
 from harness.clock import Clock, system_clock
-from harness.sensors.nse_archive import DayReport, DayStatus, NseArchive
+from harness.sensors.nse_archive import MAX_ATTEMPTS, DayReport, DayStatus, FileOutcome, NseArchive
 from harness.sensors.nse_archive_store import ArchiveStore, DayState, PayloadError
 from harness.sensors.nse_catalog import (
     IST,
@@ -38,8 +49,9 @@ from harness.sensors.nse_catalog import (
     event_time_for,
     filename_for,
     formats_for,
+    is_session_candidate,
+    session_days,
     url_for,
-    weekdays,
 )
 from harness.sensors.nse_fetch import Fetcher, Outcome, RefusedError, Response, Transport, UrllibTransport
 from harness.sensors.nse_parse import ParseError, parse_index_close, parse_participant_oi, register_parsed
@@ -47,6 +59,14 @@ from harness.sensors.nse_register import RegistrationError, register_file
 from harness.store import EventStore, make_session_factory
 
 _DECIDED = (DayStatus.COMPLETE, DayStatus.NO_SESSION)  # a day in one of these is not asked about again
+
+MAX_CONSECUTIVE_FAILURES = 10  # failed files in a row, with no fetched or held file in between, end the run
+MAX_FORMAT_FAILURE_DAYS = 5  # one (kind, format) failing validation or parsing this many days in a row ends the run
+DEFAULT_MAX_NO_SESSION_STREAK = 4  # more newly resolved no-session days in a row than this end the run
+
+_SUCCESSES = (FileOutcome.FETCHED, FileOutcome.HELD, FileOutcome.REPARSED)
+_FAILURES = (FileOutcome.TRANSIENT, FileOutcome.INVALID, FileOutcome.PARSE_FAILED, FileOutcome.UNREGISTRABLE)
+_CONTENT_FAILURES = (FileOutcome.INVALID, FileOutcome.PARSE_FAILED)
 _PARSERS = {
     FileKind.PARTICIPANT_OI: parse_participant_oi,
     FileKind.INDEX_CLOSE: parse_index_close,
@@ -65,6 +85,7 @@ class RunSummary:
     pending: int
     stopped_by_refusal: bool
     message: str
+    stopped_by_breaker: bool = False  # a circuit breaker ended the run (see the module docstring)
 
 
 @dataclass(frozen=True)
@@ -83,6 +104,7 @@ class VerifyResult:
     problems: list[str]  # files that could not be compared, or whose revision could not be fully processed
     stopped_by_refusal: bool
     message: str
+    stopped_by_breaker: bool = False
 
 
 @dataclass(frozen=True)
@@ -96,6 +118,42 @@ class StatusReport:
 # ---- backfill and daily ------------------------------------------------------------------------------------------
 
 
+class _Tripped(Exception):
+    """A circuit breaker opened: the message is the one line to print."""
+
+
+class _Breaker:
+    """Counts failed files across a run; raises _Tripped when a threshold is reached."""
+
+    def __init__(self) -> None:
+        self._failures = 0
+        self._content_failures: dict[tuple[FileKind, FileFormat], int] = {}
+
+    def record(self, day: date, kind: FileKind, fmt: FileFormat, outcome: FileOutcome, detail: str) -> None:
+        key = (kind, fmt)
+        if outcome in _SUCCESSES:
+            self._failures = 0
+            self._content_failures[key] = 0
+            return
+        if outcome not in _FAILURES:  # a 404, a capped or not-yet-closed day, a re-parse from disk: no request failed
+            return
+        self._failures += 1
+        label = f"{kind.value} ({fmt.value}) {day:%Y-%m-%d}"
+        if outcome in _CONTENT_FAILURES:
+            self._content_failures[key] = self._content_failures.get(key, 0) + 1
+            if self._content_failures[key] >= MAX_FORMAT_FAILURE_DAYS:
+                raise _Tripped(
+                    f"stopped: {kind.value} ({fmt.value}) failed validation or parsing on {MAX_FORMAT_FAILURE_DAYS} "
+                    f"days in a row (last {label}: {_one_line(detail, 100)}); the file layout may have changed, "
+                    "fix the parser or check the files before rerunning"
+                )
+        if self._failures >= MAX_CONSECUTIVE_FAILURES:
+            raise _Tripped(
+                f"stopped: {MAX_CONSECUTIVE_FAILURES} files in a row failed with no success in between (last "
+                f"{label}: {_one_line(detail, 100)}); the archive may be down or serving error pages, rerun later"
+            )
+
+
 def backfill(
     archive: NseArchive,
     start: date,
@@ -103,9 +161,20 @@ def backfill(
     *,
     today: date,
     progress: Callable[[DayReport], None] | None = None,
+    retry_failed: bool = False,
+    recheck_no_session: bool = False,
+    max_no_session_streak: int = DEFAULT_MAX_NO_SESSION_STREAK,
 ) -> RunSummary:
     # a date after today cannot have files yet: asking would only record 404s that never settle
-    return _run(archive, weekdays(start, min(end, today)), today=today, progress=progress)
+    return _run(
+        archive,
+        session_days(start, min(end, today)),
+        today=today,
+        progress=progress,
+        retry_failed=retry_failed,
+        recheck_no_session=recheck_no_session,
+        max_no_session_streak=max_no_session_streak,
+    )
 
 
 def daily(
@@ -114,30 +183,78 @@ def daily(
     today: date,
     lookback_days: int = 7,
     progress: Callable[[DayReport], None] | None = None,
+    retry_failed: bool = False,
 ) -> RunSummary:
-    """Catch up every undecided weekday from ``today - lookback_days`` through ``today``."""
-    return _run(archive, weekdays(today - timedelta(days=lookback_days), today), today=today, progress=progress)
+    """Catch up every undecided session day from ``today - lookback_days`` through ``today``."""
+    return _run(
+        archive,
+        session_days(today - timedelta(days=lookback_days), today),
+        today=today,
+        progress=progress,
+        retry_failed=retry_failed,
+    )
 
 
-def _run(archive: NseArchive, days, *, today: date, progress: Callable[[DayReport], None] | None) -> RunSummary:
+def _run(
+    archive: NseArchive,
+    days,
+    *,
+    today: date,
+    progress: Callable[[DayReport], None] | None,
+    retry_failed: bool = False,
+    recheck_no_session: bool = False,
+    max_no_session_streak: int = DEFAULT_MAX_NO_SESSION_STREAK,
+) -> RunSummary:
     counts = {status: 0 for status in DayStatus}
     processed = 0
+    breaker = _Breaker()
+    streak: list[date] = []  # newly resolved NO_SESSION days in a row
     for day in days:
-        if archive.day_status(day, today) in _DECIDED:
+        before = archive.day_status(day, today)
+        if before is DayStatus.COMPLETE:
+            streak.clear()  # a held day between two holidays: they are not one long closure
+            continue
+        if before is DayStatus.NO_SESSION and not recheck_no_session:
             continue
         try:
-            report = archive.fetch_day(day)
+            report = archive.fetch_day(
+                day,
+                # a re-checked holiday's absent rows are asked whatever their attempts
+                retry_failed=retry_failed or before is DayStatus.NO_SESSION,
+                on_file=lambda kind, fmt, outcome, detail, day=day: breaker.record(day, kind, fmt, outcome, detail),
+            )
         except RefusedError as exc:
             message = f"stopped: the archive refused the request while fetching {day:%Y-%m-%d}: {exc}"
             return _summary(processed, counts, True, message)
+        except _Tripped as exc:
+            return _summary(processed, counts, False, str(exc), breaker=True)
         processed += 1
-        counts[archive.day_status(day, today)] += 1
+        after = archive.day_status(day, today)
+        counts[after] += 1
         if progress is not None:
             progress(report)
+        if after is DayStatus.NO_SESSION:
+            streak.append(day)
+            if len(streak) > max_no_session_streak:
+                detail = f"404 in a run of {len(streak)} no_session days: not settled, asked again on the next run"
+                for held_back in streak:
+                    archive.reopen(held_back, detail)
+                counts[DayStatus.NO_SESSION] -= len(streak)
+                counts[DayStatus.PENDING] += len(streak)
+                message = (
+                    f"stopped: {len(streak)} days in a row ({streak[0]:%Y-%m-%d} to {streak[-1]:%Y-%m-%d}) came out "
+                    f"no_session, more than {max_no_session_streak}; a blanket 404 is likelier than a closure, so they "
+                    "stay pending and the next run asks again (for a real long closure use --max-no-session-streak)"
+                )
+                return _summary(processed, counts, False, message, breaker=True)
+        elif any(state is DayState.FETCHED for state in archive.kind_states(day).values()):
+            streak.clear()
     return _summary(processed, counts, False, f"processed {processed} day(s)")
 
 
-def _summary(processed: int, counts: dict[DayStatus, int], refused: bool, message: str) -> RunSummary:
+def _summary(
+    processed: int, counts: dict[DayStatus, int], refused: bool, message: str, *, breaker: bool = False
+) -> RunSummary:
     return RunSummary(
         days_processed=processed,
         complete=counts[DayStatus.COMPLETE],
@@ -147,6 +264,7 @@ def _summary(processed: int, counts: dict[DayStatus, int], refused: bool, messag
         pending=counts[DayStatus.PENDING],
         stopped_by_refusal=refused,
         message=message,
+        stopped_by_breaker=breaker,
     )
 
 
@@ -154,14 +272,15 @@ def _summary(processed: int, counts: dict[DayStatus, int], refused: bool, messag
 
 
 def verify(archive: NseArchive, *, today: date, days: int) -> VerifyResult:
-    """Re-fetch the held files of the last ``days`` weekdays and record any whose bytes changed as revisions.
+    """Re-fetch the held files of the last ``days`` session days and record any whose bytes changed as revisions.
 
     Identical bytes change nothing. A changed file is saved as a revision, registered as observed at the moment it
     was seen and, for the two small kinds, re-parsed into a parsed item keyed by the new hash. The manifest row stays
     FETCHED and is pointed at the newest bytes, unless the new bytes could not be parsed: then the row is left alone
-    so the next verify sees the same change again and retries.
+    so the next verify sees the same change again and retries. The circuit breakers apply (a 404 is neutral).
     """
-    window = _last_weekdays(today, days)
+    window = _last_session_days(today, days)
+    breaker = _Breaker()
     revisions: list[Revision] = []
     problems: list[str] = []
     checked = 0
@@ -173,33 +292,52 @@ def verify(archive: NseArchive, *, today: date, days: int) -> VerifyResult:
         url = url_for(row.kind, row.fmt, row.day)
         try:
             result = archive.fetcher.fetch(url)
+            outcome, detail = _verify_one(archive, row, url, result, label, revisions, problems)
+            if outcome is not None:
+                breaker.record(row.day, row.kind, row.fmt, outcome, detail)
         except RefusedError as exc:
             message = f"stopped: the archive refused the request while verifying {row.day:%Y-%m-%d}: {exc}"
             return VerifyResult(revisions, checked, problems, True, message)
-        if result.outcome is not Outcome.OK:
-            problems.append(f"{label}: could not re-check ({result.outcome.value}, status {result.status})")
-            continue
-        new_sha = hashlib.sha256(result.body).hexdigest()
-        if new_sha == row.sha256:
+        except _Tripped as exc:
+            return VerifyResult(revisions, checked, problems, False, str(exc), stopped_by_breaker=True)
+        if outcome in _SUCCESSES or outcome is FileOutcome.PARSE_FAILED:
             checked += 1
-            continue
-        try:
-            revision = _record_revision(archive, row.kind, row.fmt, row.day, row.sha256 or "", url, result.body)
-        except (PayloadError, RegistrationError) as exc:
-            problems.append(f"{label}: {exc}")
-            continue
-        checked += 1
-        revisions.append(revision[0])
-        if revision[1] is not None:
-            problems.append(f"{label}: revision {new_sha[:8]} saved and registered but {revision[1]}")
     return VerifyResult(revisions, checked, problems, False, f"verified {checked} file(s), {len(revisions)} revision(s)")
 
 
-def _last_weekdays(today: date, count: int) -> list[date]:
+def _verify_one(archive: NseArchive, row, url: str, result, label: str, revisions: list, problems: list):
+    """Compare one re-fetched file with the held one; return its outcome for the breaker (None for a 404)."""
+    if result.outcome is not Outcome.OK:
+        problems.append(f"{label}: could not re-check ({result.outcome.value}, status {result.status})")
+        if result.outcome is Outcome.NOT_FOUND:
+            return None, ""
+        return FileOutcome.TRANSIENT, f"{url}: {result.detail}"
+    new_sha = hashlib.sha256(result.body).hexdigest()
+    if new_sha == row.sha256:
+        return FileOutcome.HELD, ""
+    try:
+        revision, parse_problem = _record_revision(
+            archive, row.kind, row.fmt, row.day, row.sha256 or "", url, result.body
+        )
+    except PayloadError as exc:
+        problems.append(f"{label}: {exc}")
+        return FileOutcome.INVALID, str(exc)
+    except RegistrationError as exc:
+        problems.append(f"{label}: {exc}")
+        return FileOutcome.UNREGISTRABLE, str(exc)
+    revisions.append(revision)
+    if parse_problem is not None:
+        problems.append(f"{label}: revision {new_sha[:8]} saved and registered but {parse_problem}")
+        return FileOutcome.PARSE_FAILED, parse_problem
+    return FileOutcome.FETCHED, ""
+
+
+def _last_session_days(today: date, count: int) -> list[date]:
+    """The last ``count`` weekdays or EXTRA_SESSIONS up to and including ``today``."""
     found: list[date] = []
     day = today
     while len(found) < count:
-        if day.weekday() < 5:
+        if is_session_candidate(day):
             found.append(day)
         day -= timedelta(days=1)
     return found
@@ -243,17 +381,28 @@ def _record_revision(
 
 
 def status(archive: NseArchive, start: date, end: date, *, today: date) -> StatusReport:
-    """Per-status day counts and the gaps, from the manifest only. Days after ``today`` are not counted."""
+    """Per-status day counts and the gaps, from the manifest only. Days after ``today`` are not counted.
+
+    A kind whose every unfetched row is capped (no longer asked without ``--retry-failed``) says so in its gap.
+    """
     counts = {s.value: 0 for s in DayStatus}
     gaps: list[tuple[date, str]] = []
-    for day in weekdays(start, min(end, today)):
+    for day in session_days(start, min(end, today)):
         day_status = archive.day_status(day, today)
         counts[day_status.value] += 1
         if day_status in _DECIDED:
             continue
-        missing = [
-            f"{kind.value}={state.value}" for kind, state in archive.kind_states(day).items() if state is not DayState.FETCHED
-        ]
+        rows = archive.store.rows(day, day)
+        missing = []
+        for kind, state in archive.kind_states(day).items():
+            if state is DayState.FETCHED:
+                continue
+            text = f"{kind.value}={state.value}"
+            unfetched = [r for r in rows if r.kind is kind and r.state is not DayState.FETCHED]
+            known = {r.fmt for r in unfetched} == set(formats_for(kind, day))
+            if unfetched and known and all(archive.is_capped(r, today) for r in unfetched):
+                text += f" (gave up after {MAX_ATTEMPTS} attempts; --retry-failed asks again)"
+            missing.append(text)
         gaps.append((day, ", ".join(missing)))
     return StatusReport(start, end, counts, gaps)
 
