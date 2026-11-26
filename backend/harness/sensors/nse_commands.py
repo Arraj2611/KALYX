@@ -541,8 +541,10 @@ def _check_root(root: Path) -> None:
 def _run_lock(root: Path, clock: Clock):
     """Hold ``root/nse_archive.lock`` (created exclusively) for one run; another run holding it is a usage error.
 
-    The lock is removed when the run ends, however it ends (Ctrl-C, a refusal, an error). Directories created only to
-    hold the lock are removed again if they are still empty. A lock left by a killed run stays until deleted by hand.
+    The lock is removed when the run ends, however it ends (Ctrl-C, a refusal, an error), and also when writing the
+    lock's own line fails (the clock or the write raising). Only a lock this run created is ever removed: another
+    run's lock makes ``os.open`` fail before anything is owned. Directories created only to hold the lock are removed
+    again if they are still empty. A lock left by a killed run stays until deleted by hand.
     """
     _check_root(root)
     created: list[Path] = []
@@ -550,30 +552,33 @@ def _run_lock(root: Path, clock: Clock):
     while not missing.exists():
         created.append(missing)
         missing = missing.parent
-    root.mkdir(parents=True, exist_ok=True)
     lock = root / LOCK_NAME
+    owned = False
     try:
-        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-    except FileExistsError:
+        root.mkdir(parents=True, exist_ok=True)
         try:
-            recorded = _one_line(lock.read_text(encoding="ascii", errors="replace"), 80) or "no pid recorded"
-        except OSError:
-            recorded = "unreadable"
-        raise _UsageError(
-            f"another run holds the lock {lock} ({recorded}); delete that file only if no run is active"
-        ) from None
-    try:
-        started = clock().isoformat(timespec="seconds")
-        os.write(fd, f"pid {os.getpid()} started {started}\n".encode("ascii"))
-    finally:
-        os.close(fd)
-    try:
+            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            owned = True
+        except FileExistsError:
+            try:
+                recorded = _one_line(lock.read_text(encoding="ascii", errors="replace"), 80) or "no pid recorded"
+            except OSError:
+                recorded = "unreadable"
+            raise _UsageError(
+                f"another run holds the lock {lock} ({recorded}); delete that file only if no run is active"
+            ) from None
+        try:
+            started = clock().isoformat(timespec="seconds")
+            os.write(fd, f"pid {os.getpid()} started {started}\n".encode("ascii"))
+        finally:
+            os.close(fd)
         yield lock
     finally:
-        try:
-            lock.unlink()
-        except OSError:
-            pass
+        if owned:
+            try:
+                lock.unlink()
+            except OSError:
+                pass
         for directory in created:  # deepest first
             try:
                 directory.rmdir()
@@ -640,6 +645,10 @@ def main(
         if args.command == "status":
             return _status_command(args, root, db, clock, today)
         if args.command == "live-check":
+            if args.date > today:  # arguments first: a bad date never touches the lock
+                raise _UsageError(
+                    f"--date {args.date:%Y-%m-%d} is after today ({today:%Y-%m-%d}): nothing can be published yet"
+                )
             # live-check writes only to a temporary store, but it makes requests: it locks the default root so it
             # never runs alongside a backfill against it
             with _run_lock(default_root.resolve(), clock):
@@ -748,9 +757,7 @@ def _status_command(args, root: Path, db: Path, clock: Clock, today: date) -> in
 
 
 def _live_check_command(args, transport, clock: Clock, sleep, today: date) -> int:
-    day = args.date
-    if day > today:
-        raise _UsageError(f"--date {day:%Y-%m-%d} is after today ({today:%Y-%m-%d}): nothing can be published yet")
+    day = args.date  # checked against today in main, before the lock
     transport = transport or UrllibTransport()
     with tempfile.TemporaryDirectory(prefix="nse_live_check_") as scratch:
         factory = make_session_factory()  # in memory: no event-store file to leave behind

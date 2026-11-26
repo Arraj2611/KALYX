@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import subprocess
 import tempfile
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -430,16 +431,16 @@ def test_a_database_error_during_live_check_exits_2_with_one_line(locked_databas
 # ---- defaults and the data directory ----------------------------------------------------------------------------
 
 
-def test_default_paths_are_independent_of_the_cwd(tmp_path: Path, monkeypatch):
+def test_default_paths_are_independent_of_the_cwd(tmp_path: Path, monkeypatch, real_default_paths):
     first, second = tmp_path / "a", tmp_path / "b"
     first.mkdir()
     second.mkdir()
     backend = Path(nse_commands.__file__).resolve().parents[2]
 
     monkeypatch.chdir(first)
-    from_first = nse_commands.default_paths()
+    from_first = real_default_paths()
     monkeypatch.chdir(second)
-    from_second = nse_commands.default_paths()
+    from_second = real_default_paths()
 
     assert from_first == from_second
     root, db = from_first
@@ -447,6 +448,45 @@ def test_default_paths_are_independent_of_the_cwd(tmp_path: Path, monkeypatch):
     assert root == backend / "data" / "nse_archive"
     assert db == backend / "data" / "harness_store.db"
     assert backend.name == "backend" and (backend / "harness").is_dir()
+
+
+# ---- no test touches the real data root -------------------------------------------------------------------------
+
+REAL_DATA_DIR = Path(nse_commands.__file__).resolve().parents[2] / "data"
+
+
+def _inside_real_data(path: Path) -> bool:
+    resolved = Path(path).resolve()
+    return resolved == REAL_DATA_DIR or REAL_DATA_DIR in resolved.parents
+
+
+def test_the_default_paths_a_test_sees_are_outside_the_real_data_root():
+    root, db = nse_commands.default_paths()
+
+    assert not _inside_real_data(root) and not _inside_real_data(db)
+
+
+def test_the_guard_stops_a_lock_or_store_on_the_real_data_root_before_anything_happens(data_root_guard):
+    with pytest.raises(AssertionError, match="real data root"):
+        nse_commands._run_lock(REAL_DATA_DIR / "nse_archive", lambda: CLOCK_TIME)
+    with pytest.raises(AssertionError, match="real data root"):
+        nse_commands._open(
+            REAL_DATA_DIR / "nse_archive", REAL_DATA_DIR / "harness_store.db", SpyTransport(), lambda: CLOCK_TIME,
+            never_sleep,
+        )
+
+    assert len(data_root_guard.reached) == 2  # each attempt is recorded, so a swallowed error still fails teardown
+    data_root_guard.reached.clear()  # this test reached it on purpose, through the guard only
+
+
+def test_live_check_and_a_bad_live_check_date_stay_off_the_real_data_root(data_root_guard, capsys):
+    transport = served(MON)
+
+    assert main(["live-check", "--date", "2024-07-15", FLAG], transport=transport, clock=lambda: CLOCK_TIME,
+                sleep=never_sleep) == 0
+    assert main(["live-check", "--date", "2024-07-30", FLAG], transport=SpyTransport(), clock=lambda: CLOCK_TIME,
+                sleep=never_sleep) == 2
+    assert data_root_guard.reached == []
 
 
 def test_main_uses_the_package_relative_defaults_whatever_the_cwd(tmp_path: Path, monkeypatch, capsys):
@@ -469,10 +509,16 @@ def test_main_uses_the_package_relative_defaults_whatever_the_cwd(tmp_path: Path
 
 
 def test_the_data_directory_ignores_everything_except_its_own_gitignore():
-    gitignore = Path(nse_commands.__file__).resolve().parents[2] / "data" / ".gitignore"
-
-    assert gitignore.is_file()
-    assert gitignore.read_text(encoding="utf-8").splitlines() == ["*", "!.gitignore"]
+    # read from git's index, not from backend/data/: no test reads anything under the real data root
+    repo = Path(nse_commands.__file__).resolve().parents[3]
+    try:
+        shown = subprocess.run(
+            ["git", "-C", str(repo), "show", ":backend/data/.gitignore"], capture_output=True, timeout=30
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        pytest.skip("git is not available")
+    assert shown.returncode == 0, shown.stderr
+    assert shown.stdout.decode("utf-8").splitlines() == ["*", "!.gitignore"]
 
 
 # ---- circuit breakers and their options --------------------------------------------------------------------------
@@ -660,6 +706,86 @@ def test_live_check_exits_2_while_a_run_holds_the_default_root(tmp_path: Path, m
 
     assert code == 2 and spy.calls == []
     assert "77" in capsys.readouterr().out
+
+
+class ClockFailingOnCall:
+    """CLOCK_TIME, except that the ``fail_on``-th read raises ``error`` (main reads once, the lock reads next)."""
+
+    def __init__(self, fail_on: int, error: BaseException) -> None:
+        self.fail_on, self.error, self.calls = fail_on, error, 0
+
+    def __call__(self) -> datetime:
+        self.calls += 1
+        if self.calls == self.fail_on:
+            raise self.error
+        return CLOCK_TIME
+
+
+BACKFILL_MON = ["backfill", "--from", "2024-07-15", "--to", "2024-07-15", FLAG]
+
+
+@pytest.mark.parametrize("error", [RuntimeError("clock broke"), KeyboardInterrupt()], ids=["error", "ctrl-c"])
+def test_the_lock_is_removed_when_the_clock_fails_while_it_is_written(error, tmp_path: Path):
+    clock = ClockFailingOnCall(2, error)
+    args = BACKFILL_MON + ["--root", str(tmp_path / "root"), "--db", str(tmp_path / "db" / "store.db")]
+
+    if isinstance(error, KeyboardInterrupt):
+        assert main(args, transport=SpyTransport(), clock=clock, sleep=never_sleep) == 130
+    else:
+        with pytest.raises(RuntimeError, match="clock broke"):
+            main(args, transport=SpyTransport(), clock=clock, sleep=never_sleep)
+
+    assert clock.calls == 2
+    assert not (tmp_path / "root").exists()  # neither the lock nor the directory made for it is left behind
+
+
+def test_the_lock_is_removed_when_writing_it_fails(tmp_path: Path, monkeypatch, capsys):
+    import os
+
+    real_write = os.write
+
+    def write(fd, data):
+        if bytes(data).startswith(b"pid "):  # the lock's own line; anything else (pytest's output) goes through
+            raise OSError(28, "No space left on device")
+        return real_write(fd, data)
+
+    monkeypatch.setattr(os, "write", write)
+
+    code = run(BACKFILL_MON, tmp_path, SpyTransport())
+
+    monkeypatch.undo()
+    assert code == 2 and "No space left" in capsys.readouterr().out
+    assert not (tmp_path / "root").exists()
+
+
+def test_live_check_rejects_a_date_after_today_before_looking_at_the_lock(capsys):
+    root, _ = nse_commands.default_paths()
+    root.mkdir(parents=True)
+    (root / LOCK_NAME).write_text("pid 77\n", encoding="ascii")
+
+    code = main(["live-check", "--date", "2024-07-30", FLAG], transport=SpyTransport(), clock=lambda: CLOCK_TIME,
+                sleep=never_sleep)
+
+    out = capsys.readouterr().out
+    assert code == 2
+    assert "after today" in out and "77" not in out  # the date is the problem named, not the other run's lock
+    assert (root / LOCK_NAME).read_text(encoding="ascii") == "pid 77\n"
+
+
+def test_a_bad_live_check_date_takes_no_lock(monkeypatch):
+    locked: list[Path] = []
+    take_lock = nse_commands._run_lock
+
+    def recording_lock(root, clock):
+        locked.append(root)
+        return take_lock(root, clock)
+
+    monkeypatch.setattr(nse_commands, "_run_lock", recording_lock)
+
+    assert main(["live-check", "--date", "2024-07-30", FLAG], transport=SpyTransport(), clock=lambda: CLOCK_TIME,
+                sleep=never_sleep) == 2
+    assert locked == []
+    assert not nse_commands.default_paths()[0].exists()
 
 
 # ---- relative paths ----------------------------------------------------------------------------------------------
