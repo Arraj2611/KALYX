@@ -49,11 +49,24 @@ CASH_NEW_ROW = "2024-06-28,2024-06-28,CM,NSE,STK,19300,INE0PQ001012,VISHNUINFR,S
 FNO_NEW_ROW = "2024-06-28,2024-06-28,FO,NSE,STO,114310,,IGL,,2024-07-25,2024-07-25,530.00,PE,IGL24JUL530PE,40.05"
 
 
-def make_zip(member: str, text: str, nl: str = "\n") -> bytes:
+_ZIP_TIME = (2024, 1, 1, 0, 0, 0)  # every test zip carries this member time, never the current one
+
+
+def zip_members(*members: tuple[str, bytes], compression: int = zipfile.ZIP_DEFLATED) -> bytes:
+    """A zip of the given members, byte for byte the same whenever it is built (fixed time and attributes)."""
     buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
-        z.writestr(member, text.replace("\n", nl).encode("utf-8"))
+    with zipfile.ZipFile(buf, "w") as z:
+        for name, data in members:
+            info = zipfile.ZipInfo(name, date_time=_ZIP_TIME)
+            info.compress_type = compression
+            info.create_system = 3
+            info.external_attr = 0o644 << 16
+            z.writestr(info, data)
     return buf.getvalue()
+
+
+def make_zip(member: str, text: str, nl: str = "\n") -> bytes:
+    return zip_members((member, text.replace("\n", nl).encode("utf-8")))
 
 
 def valid_payloads() -> list[tuple[FileKind, FileFormat, bytes]]:
@@ -123,17 +136,13 @@ def test_corrupt_zip_member_is_rejected():
 
 
 def test_zip_with_no_or_several_csv_members_is_rejected():
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w") as z:
-        z.writestr("a.csv", _CASH_OLD_HEADER + "\n")
-        z.writestr("b.csv", _CASH_OLD_HEADER + "\n")
+    header = (_CASH_OLD_HEADER + "\n").encode()
+    two = zip_members(("a.csv", header), ("b.csv", header), compression=zipfile.ZIP_STORED)
     with pytest.raises(PayloadError, match="exactly one"):
-        validate_payload(FileKind.CASH, FileFormat.OLD, buf.getvalue())
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w") as z:
-        z.writestr("readme.txt", "hello")
+        validate_payload(FileKind.CASH, FileFormat.OLD, two)
+    none = zip_members(("readme.txt", b"hello"), compression=zipfile.ZIP_STORED)
     with pytest.raises(PayloadError, match="exactly one"):
-        validate_payload(FileKind.CASH, FileFormat.OLD, buf.getvalue())
+        validate_payload(FileKind.CASH, FileFormat.OLD, none)
 
 
 def test_wrong_header_is_rejected_naming_the_kind():
@@ -175,10 +184,28 @@ def test_bom_prefixed_plain_file_passes():
 def test_bom_and_crlf_inside_a_zip_member_pass():
     body = make_zip("cm28JUN2024bhav.csv", _CASH_OLD_HEADER + "\nAAA,EQ,1\n", nl="\r\n")
     validate_payload(FileKind.CASH, FileFormat.OLD, body)
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w") as z:
-        z.writestr("cm28JUN2024bhav.csv", b"\xef\xbb\xbf" + _CASH_OLD_HEADER.encode() + b"\r\nAAA,EQ,1\r\n")
-    validate_payload(FileKind.CASH, FileFormat.OLD, buf.getvalue())
+    bom = zip_members(
+        ("cm28JUN2024bhav.csv", b"\xef\xbb\xbf" + _CASH_OLD_HEADER.encode() + b"\r\nAAA,EQ,1\r\n"),
+        compression=zipfile.ZIP_STORED,
+    )
+    validate_payload(FileKind.CASH, FileFormat.OLD, bom)
+
+
+def test_test_zips_are_byte_identical_whatever_the_time(monkeypatch):
+    """A test zip must not carry the time it was built at (DOS times tick every 2 s: verify saw false revisions)."""
+    from tests.harness.sensors.test_nse_archive import payload  # the transport's payloads are built from make_zip
+
+    def built_at(epoch: float) -> list[bytes]:
+        monkeypatch.setattr(zipfile.time, "time", lambda: epoch)
+        days = (date(2024, 7, 1), date(2024, 7, 15))
+        return [body for _, _, body in valid_payloads()] + [
+            payload(kind, fmt, day) for day in days for kind in (FileKind.CASH, FileKind.FNO)
+            for fmt in (FileFormat.OLD, FileFormat.NEW)
+        ] + [zip_members(("a.csv", b"x"), ("b.csv", b"y"), compression=zipfile.ZIP_STORED)]
+
+    early, late = built_at(946_684_800.0), built_at(1_900_000_000.0)  # 2000-01-01 and 2030-03-17
+
+    assert early == late
 
 
 def test_a_kind_and_format_with_no_archive_file_is_rejected():
