@@ -43,6 +43,10 @@ _ZIP_HEADERS: dict[tuple[FileKind, FileFormat], str] = {
 # The new cash and F&O headers are identical; the Sgmt column of the first data row tells them apart.
 _NEW_SEGMENT = {FileKind.CASH: "CM", FileKind.FNO: "FO"}
 _SGMT_INDEX = 2
+# The new format's first column (TradDt) is the trading date as YYYY-MM-DD (pinned from the 2024-06-28 rows the
+# tests copy). The old format's TIMESTAMP column is not checked: no real old-format data row is pinned in the repo,
+# so its date format is not guessed.
+_TRADE_DATE_INDEX = 0
 
 # Plain kinds: the file's first line (index close) or first two lines (participant OI) must match.
 _INDEX_CLOSE_HEADER = "Index Name,Index Date,Open Index Value,"
@@ -66,7 +70,7 @@ def _lines(head: bytes) -> list[str]:
     return [line.decode("utf-8", errors="replace") for line in _LINE_BREAK.split(head)]
 
 
-def _validate_zip(kind: FileKind, fmt: FileFormat, body: bytes, expected: str) -> None:
+def _validate_zip(kind: FileKind, fmt: FileFormat, body: bytes, expected: str, day: Optional[date]) -> None:
     try:
         archive = zipfile.ZipFile(io.BytesIO(body))
     except (zipfile.BadZipFile, ValueError, EOFError) as exc:
@@ -97,6 +101,12 @@ def _validate_zip(kind: FileKind, fmt: FileFormat, body: bytes, expected: str) -
             raise _fail(kind, fmt, f"first data row is too short to read the segment: {data[0][:80]!r}")
         if cells[_SGMT_INDEX] != want:
             raise _fail(kind, fmt, f"first data row is segment {cells[_SGMT_INDEX]!r}, wanted {want!r}")
+        if day is not None and cells[_TRADE_DATE_INDEX] != f"{day:%Y-%m-%d}":
+            raise _fail(
+                kind,
+                fmt,
+                f"first data row is dated {cells[_TRADE_DATE_INDEX]!r}, but the file is filed under {day:%Y-%m-%d}",
+            )
 
 
 def _data_rows(kind: FileKind, fmt: FileFormat, after_header: list[str]) -> list[str]:
@@ -126,8 +136,11 @@ def _validate_plain(kind: FileKind, fmt: FileFormat, body: bytes) -> None:
     _data_rows(kind, fmt, lines[2:])
 
 
-def validate_payload(kind: FileKind, fmt: FileFormat, body: bytes) -> None:
-    """Raise PayloadError unless ``body`` looks like the real file for this kind and format."""
+def validate_payload(kind: FileKind, fmt: FileFormat, body: bytes, *, day: Optional[date] = None) -> None:
+    """Raise PayloadError unless ``body`` looks like the real file for this kind and format.
+
+    With ``day``, a new-format cash or F&O file must also carry that trading date in its first data row.
+    """
     if not body:
         raise _fail(kind, fmt, "empty body")
     if kind in (FileKind.PARTICIPANT_OI, FileKind.INDEX_CLOSE):
@@ -138,7 +151,7 @@ def validate_payload(kind: FileKind, fmt: FileFormat, body: bytes) -> None:
     expected = _ZIP_HEADERS.get((kind, fmt))
     if expected is None:
         raise _fail(kind, fmt, "no such archive file")
-    _validate_zip(kind, fmt, body, expected)
+    _validate_zip(kind, fmt, body, expected, day)
 
 
 class DayState(str, Enum):
@@ -240,7 +253,7 @@ class ArchiveStore:
 
     def save_file(self, kind: FileKind, fmt: FileFormat, day: date, body: bytes) -> SavedFile:
         """Validate, then write the exact bytes. Different bytes for an existing name become a revision."""
-        validate_payload(kind, fmt, body)
+        validate_payload(kind, fmt, body, day=day)
         sha = hashlib.sha256(body).hexdigest()
         name = filename_for(kind, fmt, day)
         base = self.root / kind.value / f"{day.year:04d}" / name

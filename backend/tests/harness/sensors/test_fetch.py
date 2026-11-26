@@ -122,6 +122,37 @@ def test_429_raises_refused_error():
     assert URL in str(err.value)
 
 
+def test_a_persistent_401_is_a_refusal_like_403():
+    transport = FakeTransport({URL: [Response(401, b"")] * 3})
+    fetcher, _ = make_fetcher(transport)
+    with pytest.raises(RefusedError) as err:
+        fetcher.fetch(URL)
+    assert "401" in str(err.value) and URL in str(err.value)
+    assert len(transport.calls) == 3
+
+
+def test_a_401_that_clears_on_retry_is_not_a_refusal():
+    transport = FakeTransport({URL: [Response(401, b""), Response(200, b"ok")]})
+    fetcher, _ = make_fetcher(transport)
+    assert fetcher.fetch(URL).outcome is Outcome.OK
+
+
+def test_the_refusal_message_says_when_the_warm_up_was_refused_too():
+    transport = FakeTransport({URL: [Response(403, b"", warm_up_status=403)] * 3})
+    fetcher, _ = make_fetcher(transport)
+    with pytest.raises(RefusedError) as err:
+        fetcher.fetch(URL)
+    assert "warm-up" in str(err.value) and "refused" in str(err.value)
+
+
+def test_the_refusal_message_does_not_blame_a_warm_up_that_worked():
+    transport = FakeTransport({URL: [Response(403, b"", warm_up_status=200)] * 3})
+    fetcher, _ = make_fetcher(transport)
+    with pytest.raises(RefusedError) as err:
+        fetcher.fetch(URL)
+    assert "warm-up" not in str(err.value)
+
+
 def test_consecutive_requests_are_spaced_by_at_least_min_gap():
     other = URL + "2"
     transport = FakeTransport({URL: [Response(200, b"a")], other: [Response(200, b"b")]})
@@ -289,6 +320,8 @@ class _Handler(BaseHTTPRequestHandler):
                 self._reply(200, b"secret")
             else:
                 self._reply(403, b"denied")
+        elif self.path == "/warm403":
+            self._reply(403, b"denied")
         elif self.path == "/always403":
             self._reply(403, b"denied")
         elif self.path == "/redir":
@@ -399,3 +432,12 @@ def test_a_refused_url_keeps_one_gap_between_every_real_request(server):
     gaps = [b - a for a, b in zip(httpd.hit_times, httpd.hit_times[1:])]
     assert len(gaps) == 8
     assert all(g >= 1.0 - 1e-9 for g in gaps), gaps
+
+
+def test_the_transport_reports_the_warm_up_status_on_a_refused_get(server):
+    httpd, base = server
+    denied = UrllibTransport(timeout_s=5.0, warm_url=base + "/warm403")
+    assert denied.get(base + "/always403").warm_up_status == 403
+    fine = UrllibTransport(timeout_s=5.0, warm_url=base + "/warm")
+    assert fine.get(base + "/always403").warm_up_status == 200
+    assert fine.get(base + "/ok").warm_up_status is None  # no warm-up was needed

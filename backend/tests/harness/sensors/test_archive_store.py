@@ -412,3 +412,36 @@ def test_single_data_row_files_of_each_kind_still_pass():
         FileFormat.PLAIN,
         (_PARTICIPANT_TITLE + "\r\n" + _PARTICIPANT_HEADER + "\r\nCLIENT,1").encode(),
     )
+
+
+# ---- the content date of the new cash and F&O files --------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("kind", "member", "row"),
+    [
+        (FileKind.CASH, "BhavCopy_NSE_CM_0_0_0_20240628_F_0000.csv", CASH_NEW_ROW),
+        (FileKind.FNO, "BhavCopy_NSE_FO_0_0_0_20240628_F_0000.csv", FNO_NEW_ROW),
+    ],
+)
+def test_a_new_format_file_dated_another_day_is_rejected(kind, member, row):
+    body = make_zip(member, _UDIFF_HEADER + "\n" + row + "\n")  # TradDt 2024-06-28
+
+    validate_payload(kind, FileFormat.NEW, body, day=DAY)
+    with pytest.raises(PayloadError) as err:
+        validate_payload(kind, FileFormat.NEW, body, day=date(2024, 7, 1))
+    assert "2024-06-28" in str(err.value) and "2024-07-01" in str(err.value)
+
+
+def test_save_file_checks_the_content_date_and_writes_nothing_on_a_mismatch(store: ArchiveStore, tmp_path: Path):
+    body = make_zip("BhavCopy_NSE_CM_0_0_0_20240701_F_0000.csv", _UDIFF_HEADER + "\n" + CASH_NEW_ROW + "\n")
+
+    with pytest.raises(PayloadError):
+        store.save_file(FileKind.CASH, FileFormat.NEW, date(2024, 7, 1), body)
+    assert not [p for p in (tmp_path / "archive").rglob("*") if p.is_file()]
+
+
+def test_the_old_format_content_date_is_not_checked():
+    """No real old-format data row is pinned in the repo, so its TIMESTAMP format is not guessed."""
+    body = make_zip("cm28JUN2024bhav.csv", _CASH_OLD_HEADER + "\nAAA,EQ,1\n")
+    validate_payload(FileKind.CASH, FileFormat.OLD, body, day=date(2024, 7, 1))

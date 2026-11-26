@@ -12,7 +12,7 @@ import random
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from http.cookiejar import CookieJar
 from typing import Callable, Protocol
@@ -23,13 +23,17 @@ DEFAULT_USER_AGENT = (
     "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 )
 
-_REFUSAL_STATUSES = (403, 429)
+# 401 arrives here only after the transport's own re-warm and retry, so a persistent one is a refusal too.
+_REFUSAL_STATUSES = (401, 403, 429)
 
 
 @dataclass(frozen=True)
 class Response:
     status: int
     body: bytes
+    # The status of the cookie warm-up the transport made inside this get() (None when it made none). Diagnostic
+    # only: it lets a refusal message say that the warm-up itself was refused.
+    warm_up_status: int | None = field(default=None, compare=False)
 
 
 class Transport(Protocol):
@@ -53,7 +57,7 @@ class FetchResult:
 
 
 class RefusedError(RuntimeError):
-    """The server keeps answering 403 or 429 after the backoff attempts: stop the whole run."""
+    """The server keeps answering 401, 403 or 429 after the backoff attempts: stop the whole run."""
 
 
 class Fetcher:
@@ -88,6 +92,7 @@ class Fetcher:
         status: int | None = None
         detail = ""
         refused_status: int | None = None  # a refusal seen in any attempt is never forgotten
+        warm_up_refused: int | None = None  # a refused cookie warm-up seen in any attempt
         for attempt in range(self._max_attempts):
             if attempt > 0:
                 self._sleep(self._backoff_s[min(attempt - 1, len(self._backoff_s) - 1)])
@@ -106,6 +111,8 @@ class Fetcher:
             if status == 404:
                 return FetchResult(Outcome.NOT_FOUND, status)
             detail = f"HTTP {status}"
+            if response.warm_up_status in _REFUSAL_STATUSES:
+                warm_up_refused = response.warm_up_status
             if status in _REFUSAL_STATUSES:
                 refused_status = status
                 continue
@@ -113,7 +120,10 @@ class Fetcher:
                 continue
             break  # unexpected status: do not hammer
         if refused_status is not None:
-            raise RefusedError(f"{url} refused with HTTP {refused_status} after {self._max_attempts} attempts")
+            message = f"{url} refused with HTTP {refused_status} after {self._max_attempts} attempts"
+            if warm_up_refused is not None:
+                message += f"; the cookie warm-up request was itself refused with HTTP {warm_up_refused}"
+            raise RefusedError(message)
         return FetchResult(Outcome.TRANSIENT, status, detail=detail)
 
     def _throttle_and_stamp(self) -> None:
@@ -150,15 +160,16 @@ class UrllibTransport:
             urllib.request.HTTPCookieProcessor(CookieJar()), _NoRedirect()
         )
 
-    def warm_up(self) -> None:
-        """Visit the home page so the cookie jar holds the session cookies the archive expects."""
-        self._request(self._warm_url)
+    def warm_up(self) -> int:
+        """Visit the home page so the cookie jar holds the session cookies the archive expects; return its status."""
+        return self._request(self._warm_url).status
 
     def get(self, url: str) -> Response:
         response = self._request(url)
         if response.status in (401, 403):
-            self.warm_up()
-            response = self._request(url)
+            warm_status = self.warm_up()
+            retried = self._request(url)
+            response = Response(retried.status, retried.body, warm_up_status=warm_status)
         return response
 
     def _request(self, url: str) -> Response:

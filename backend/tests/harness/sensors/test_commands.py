@@ -59,7 +59,8 @@ def revised_bytes(kind: FileKind, fmt: FileFormat, day: date) -> bytes:
     if kind is FileKind.INDEX_CLOSE:
         return payload(kind, fmt, day).replace(b"24010.6", b"24011.6")
     assert kind is FileKind.CASH and fmt is FileFormat.NEW
-    text = _UDIFF_HEADER + "\n" + CASH_NEW_ROW + "\n" + CASH_NEW_ROW.replace("VISHNUINFR", "OTHER") + "\n"
+    row = CASH_NEW_ROW.replace("2024-06-28", f"{day:%Y-%m-%d}")
+    text = _UDIFF_HEADER + "\n" + row + "\n" + row.replace("VISHNUINFR", "OTHER") + "\n"
     return make_zip(f"BhavCopy_NSE_CM_0_0_0_{day:%Y%m%d}_F_0000.csv", text)
 
 

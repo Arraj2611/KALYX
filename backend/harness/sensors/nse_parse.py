@@ -98,9 +98,12 @@ def _clean(cell: str) -> str:
     return " ".join(cell.split())
 
 
-def _rows(lines: list[str]) -> list[list[str]]:
-    """CSV rows with blank lines and all-empty rows dropped."""
-    return [row for row in csv.reader(lines) if any(cell.strip() for cell in row)]
+def _rows(lines: list[str], filename: str) -> list[list[str]]:
+    """CSV rows with blank lines and all-empty rows dropped. A malformed CSV (csv.Error) is a ParseError."""
+    try:
+        return [row for row in csv.reader(lines) if any(cell.strip() for cell in row)]
+    except csv.Error as exc:
+        raise ParseError(f"{filename}: not readable as CSV ({exc})") from exc
 
 
 def _trim_trailing_empty(row: list[str]) -> list[str]:
@@ -148,7 +151,7 @@ def parse_participant_oi(body: bytes, *, filename: str) -> dict:
     except ValueError as exc:
         raise ParseError(f"{filename}: impossible date in title row {title.strip()!r}") from exc
 
-    rows = _rows(lines[1:])
+    rows = _rows(lines[1:], filename)
     if not rows:
         raise ParseError(f"{filename}: no header row after the title row")
     header = tuple(_clean(cell) for cell in _trim_trailing_empty(rows[0]))
@@ -194,7 +197,7 @@ def _index_date(cell: str, *, filename: str, name: str) -> date:
 def parse_index_close(body: bytes, *, filename: str) -> dict:
     """``{"trading_date": "YYYY-MM-DD", "indices": {name: {open, high, low, close, ...}}}``; ``-``/blank is None."""
     lines = _decode(body, filename).splitlines()
-    rows = _rows(lines)
+    rows = _rows(lines, filename)
     if not rows:
         raise ParseError(f"{filename}: no header row (the file is empty or has only blank lines)")
     header = tuple(_clean(cell) for cell in _trim_trailing_empty(rows[0]))

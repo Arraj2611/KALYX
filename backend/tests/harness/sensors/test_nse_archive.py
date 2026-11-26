@@ -12,7 +12,13 @@ from harness.sensors.nse_archive_store import ArchiveStore, DayState
 from harness.sensors.nse_catalog import IST, SMALL_KINDS, FileFormat, FileKind, formats_for, url_for
 from harness.sensors.nse_fetch import Fetcher, RefusedError, Response
 from harness.store import EventStore, make_session_factory
-from tests.harness.sensors.test_archive_store import valid_payloads
+from tests.harness.sensors.test_archive_store import (
+    CASH_NEW_ROW,
+    FNO_NEW_ROW,
+    _UDIFF_HEADER,
+    make_zip,
+    valid_payloads,
+)
 from tests.harness.sensors.test_parse import INDEX_ROWS, TITLE, _index_text, _participant_text
 
 DAY = date(2024, 7, 15)  # a Monday, new format only
@@ -33,6 +39,10 @@ def payload(kind: FileKind, fmt: FileFormat, day: date) -> bytes:
     if kind is FileKind.INDEX_CLOSE:
         rows = [row.replace("28-06-2024", f"{day:%d-%m-%Y}") for row in INDEX_ROWS]
         return _index_text(rows=rows).encode("utf-8")
+    if fmt is FileFormat.NEW:  # the new format's first data row carries the trading date, and it is checked
+        row = (CASH_NEW_ROW if kind is FileKind.CASH else FNO_NEW_ROW).replace("2024-06-28", f"{day:%Y-%m-%d}")
+        segment = "CM" if kind is FileKind.CASH else "FO"
+        return make_zip(f"BhavCopy_NSE_{segment}_0_0_0_{day:%Y%m%d}_F_0000.csv", _UDIFF_HEADER + "\n" + row + "\n")
     return _ZIPS[(kind, fmt)]
 
 

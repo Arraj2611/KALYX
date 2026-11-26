@@ -8,6 +8,8 @@ from harness.sensors.nse_catalog import (
     event_time_for,
     filename_for,
     formats_for,
+    EXTRA_SESSIONS,
+    session_days,
     url_for,
     weekdays,
 )
@@ -88,3 +90,21 @@ def test_new_cash_url_for_a_march_2025_date():
         "https://nsearchives.nseindia.com/content/cm/BhavCopy_NSE_CM_0_0_0_20250303_F_0000.csv.zip"
     )
     assert filename_for(FileKind.CASH, FileFormat.NEW, day) == "BhavCopy_NSE_CM_0_0_0_20250303_F_0000.csv.zip"
+
+
+def test_extra_sessions_are_the_listed_weekend_dates():
+    assert EXTRA_SESSIONS == (
+        date(2019, 10, 27), date(2020, 2, 1), date(2020, 11, 14), date(2023, 11, 12), date(2024, 1, 20),
+        date(2024, 3, 2), date(2024, 5, 18), date(2025, 2, 1), date(2026, 2, 1), date(2026, 11, 8),
+    )
+    assert all(day.weekday() >= 5 for day in EXTRA_SESSIONS)  # weekdays are iterated anyway
+
+
+def test_session_days_are_weekdays_plus_the_extra_sessions_in_range_in_order():
+    # Fri 2024-01-19, the special Saturday session 2024-01-20, then Mon 2024-01-22
+    assert list(session_days(date(2024, 1, 19), date(2024, 1, 22))) == [
+        date(2024, 1, 19), date(2024, 1, 20), date(2024, 1, 22),
+    ]
+    assert list(session_days(date(2024, 1, 20), date(2024, 1, 20))) == [date(2024, 1, 20)]
+    assert list(session_days(date(2024, 1, 21), date(2024, 1, 21))) == []  # an ordinary Sunday
+    assert list(session_days(date(2024, 1, 22), date(2024, 1, 19))) == []

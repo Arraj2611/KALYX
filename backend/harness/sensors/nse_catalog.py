@@ -103,3 +103,36 @@ def weekdays(start: date, end: date) -> Iterator[date]:
         if day.weekday() < 5:
             yield day
         day += timedelta(days=1)
+
+
+# Weekend days on which NSE held a full or special trading session (Budget days, Diwali muhurat trading, disaster
+# recovery drills with live trading). Iterated as well as the weekdays so such a session is not silently missed.
+# 2026-02-01 and 2026-11-08 were confirmed by a web news and exchange-page search on 2026-11-26; the others come from
+# the reviewer's and the controller's background knowledge and are unverified. A wrong date costs only a few 404s
+# and then shows as no_session.
+EXTRA_SESSIONS: tuple[date, ...] = (
+    date(2019, 10, 27),
+    date(2020, 2, 1),
+    date(2020, 11, 14),
+    date(2023, 11, 12),
+    date(2024, 1, 20),
+    date(2024, 3, 2),
+    date(2024, 5, 18),
+    date(2025, 2, 1),
+    date(2026, 2, 1),
+    date(2026, 11, 8),
+)
+
+
+def is_session_candidate(day: date) -> bool:
+    """A weekday, or one of the known weekend sessions."""
+    return day.weekday() < 5 or day in EXTRA_SESSIONS
+
+
+def session_days(start: date, end: date) -> Iterator[date]:
+    """The weekdays and the EXTRA_SESSIONS between start and end inclusive, in date order. No holiday logic."""
+    day = start
+    while day <= end:
+        if is_session_candidate(day):
+            yield day
+        day += timedelta(days=1)

@@ -403,3 +403,13 @@ def test_a_participant_integer_too_large_for_int_raises_parse_error():
     with pytest.raises(ParseError) as caught:
         parse_participant_oi(_participant(rows=rows), filename="f.csv")
     assert "f.csv" in str(caught.value) and "FII" in str(caught.value)
+
+
+def test_a_csv_field_over_the_reader_limit_raises_parse_error_naming_the_file():
+    huge = '"' + "x" * 200_000 + '"'  # larger than csv's default field limit: the reader raises csv.Error
+    with pytest.raises(ParseError) as err:
+        parse_index_close(_index_text(rows=[huge + ",28-06-2024,1,1,1,1,1,1,1,1,1,1,1"]).encode("utf-8"), filename="big.csv")
+    assert "big.csv" in str(err.value)
+    with pytest.raises(ParseError) as err:
+        parse_participant_oi(_participant_text(header=HEADER + "," + huge).encode("utf-8"), filename="big_oi.csv")
+    assert "big_oi.csv" in str(err.value)
