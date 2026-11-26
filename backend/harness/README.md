@@ -137,33 +137,67 @@ Both formats exist for 2024-06-28 to 2024-07-05. A cash or F&O day counts as com
 Commands, all from `backend/`:
 
 ```
-python -m harness.sensors.nse_commands backfill --from 2019-01-01 [--to YYYY-MM-DD|today] --accept-unreviewed-terms
-python -m harness.sensors.nse_commands daily [--lookback-days 7] --accept-unreviewed-terms
+python -m harness.sensors.nse_commands backfill --from 2019-01-01 [--to YYYY-MM-DD|today] [--retry-failed]
+    [--recheck-no-session] [--max-no-session-streak 4] --accept-unreviewed-terms
+python -m harness.sensors.nse_commands daily [--lookback-days 7] [--retry-failed] --accept-unreviewed-terms
 python -m harness.sensors.nse_commands verify --days N --accept-unreviewed-terms
 python -m harness.sensors.nse_commands live-check --date YYYY-MM-DD --accept-unreviewed-terms
 python -m harness.sensors.nse_commands status [--from YYYY-MM-DD] [--to YYYY-MM-DD|today]
 ```
 
-`--root` and `--db` override the default locations (which come from the package location, not the current directory).
+`--root` and `--db` override the default locations (which come from the package location, not the current directory);
+a relative path is resolved against the current directory once, so every stored path is absolute.
+The days iterated are the weekdays plus a short list of weekend trading sessions (`EXTRA_SESSIONS` in
+`nse_catalog.py`: Budget days, Diwali muhurat sessions, special Saturday sessions; only 2026-02-01 and 2026-11-08 are
+confirmed, a wrong date costs a few 404s and shows as NO_SESSION). A day whose 15:30 IST close is still ahead of the
+clock is not requested.
 `backfill` and `daily` skip days already COMPLETE or NO_SESSION and resume from the manifest, so a stopped run can be
-repeated. `daily` is meant for the evening (after about 19:30 IST) and re-checks the weekdays
-within the last `--lookback-days` calendar days (default 7, so 5 or 6 weekdays), so a missed evening is repaired by the next run. `verify` re-fetches the held files of the last N weekdays and records any
+repeated. `daily` is meant for the evening (after about 19:30 IST) and re-checks the session days
+within the last `--lookback-days` calendar days (default 7, so 5 or 6 weekdays), so a missed evening is repaired by
+the next run. `verify` re-fetches the held files of the last N session days and records any
 whose bytes changed as a revision (a new item, never an overwrite). `live-check` fetches one day into a temporary
 store that is deleted afterwards and prints one line per kind and format (outcome, bytes, sha256 prefix, state); it
 writes nothing under the default root. `status` reads the manifest only: it makes no request and never creates the
 root or the database (before the first run it says nothing has been fetched).
 
-Exit codes: 0 done, 2 usage, input or storage error, 3 stopped by a refusal, 130 interrupted. A storage failure
-partway through a run (an unwritable path, a full disk, a locked database) prints one `error:` line and also exits 2;
-the manifest stays consistent and the same command resumes.
+**Failed files.** A small file that was saved but failed to parse keeps its hash and path on its manifest row; later
+runs parse the held bytes again from disk (no request), and the parsed item takes the stored file item's
+availability, so nothing becomes visible earlier than the file did. If the file is missing or its bytes changed, it
+is fetched again. A FAILED row without a held file, or an ABSENT row, for a day past the 3-day grace window is not
+asked again once it has 5 attempts (`MAX_ATTEMPTS`); `--retry-failed` asks those again. `status` still lists them as
+gaps, marked `gave up after 5 attempts`. Pending rows (transient failures, anything inside the window) are never
+capped.
+
+**Holidays and blanket 404s.** A run that settles more than 4 new NO_SESSION days in a row (a day with a held file
+resets the count) stops with exit 3, because a blanket 404 is likelier than a closure; those days go back to pending
+and the next ordinary run asks them again. For a genuine long closure, `backfill --max-no-session-streak N` raises the
+threshold. `backfill --recheck-no-session` asks days already settled as NO_SESSION again (for example after a
+blanket 404 was settled before this check existed).
+
+**One run at a time.** `backfill`, `daily` and `verify` hold a lock file, `nse_archive.lock`, in the archive root for
+the whole run (`live-check` locks the default root); `status` takes no lock. A second run exits 2 naming the lock file
+and the PID recorded in it. The lock is removed when a run ends, including after Ctrl-C, a refusal or an error; if a
+run was killed outright the file stays, and it may be deleted by hand only when no run is active.
+
+Exit codes: 0 done, 2 usage, input or storage error (or another run holds the lock), 3 stopped by a refusal or a
+circuit breaker, 130 interrupted. A storage failure partway through a run (an unwritable path, a full disk, a locked
+database) prints one `error:` line and also exits 2; the manifest stays consistent and the same command resumes.
 
 **Why the flag.** Every command that makes a real request refuses to start without `--accept-unreviewed-terms`
 (exit 2, nothing created). NSE's terms for automated bulk download have not been reviewed and an address block is
 possible, so the first live run is an explicit decision by the owner. The throttle is conservative: one request per
-second plus jitter, three attempts with backoff, and the run stops at the first refusal (HTTP 403 or 429 after the
-backoff), printing the date and URL. The manifest keeps everything fetched before it. A full backfill is about 11,000
-requests (roughly three hours) and can be run in pieces. The real backfill is the owner's run; nothing here has made
-one.
+second plus jitter, three attempts with backoff, and the run stops at the first refusal (HTTP 401, 403 or 429 after
+the transport's re-warm and the backoff), printing the date and URL and whether the cookie warm-up was itself
+refused. Circuit breakers also stop a run with exit 3: 10 failed files in a row with no fetched or held file in
+between (a 404 neither counts nor resets), or one kind and format failing validation or parsing on 5 days in a row.
+The manifest keeps everything fetched before a stop.
+
+Request estimate (computed from the catalog, not measured): 2019-01-01 to 2026-11-26 has 2,073 session days
+(weekdays plus the listed weekend sessions), four files a day and six on the six format-overlap days, so a clean
+backfill is about 8,300 requests. That figure already includes the holidays, which answer 404 to their four
+requests; retries of transient failures (up to three attempts each), the warm-up and retry on a 401 or 403, and days
+asked again inside the grace window come on top. At one request a second that is roughly two and a half hours; the
+run is resumable and can be done in pieces. The real backfill is the owner's run; nothing here has made one.
 
 **Availability rule.** A file's `event_time` is the trading day's close, 15:30 IST. Its `available_time` is the earlier of
 the real fetch time and an assumed bound of 08:00 IST on the next calendar day. If the fetch time wins the item is
@@ -173,7 +207,7 @@ time, so results that depend on `assumed` availability must say so. A revision i
 seen.
 
 **Day statuses.** A 404 is only provisional: inside the 3-day grace window it stays pending and is asked again. Per
-weekday, `status` reports:
+session day, `status` reports:
 
 - COMPLETE: every kind has a fetched file.
 - NO_SESSION: both small files are absent past the grace window (a holiday); nothing else was published.

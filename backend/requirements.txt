@@ -60,7 +60,7 @@ python-telegram-bot>=20.0
 pyyaml>=6.0.1
 
 # Time zones: zoneinfo has no IANA database of its own on Windows (Asia/Kolkata for the NSE archive sensor)
-tzdata>=2024.1
+tzdata>=2023.3
 
 # Async performance
 uvloop>=0.19.0; sys_platform != 'win32'

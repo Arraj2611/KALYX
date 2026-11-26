@@ -27,7 +27,9 @@ passes its own clock). Run it from ``backend/`` as ``python -m harness.sensors.n
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
+import os
 import re
 import sys
 import tempfile
@@ -111,7 +113,7 @@ class VerifyResult:
 class StatusReport:
     start: date
     end: date
-    counts: dict[str, int]  # every DayStatus value -> number of weekdays
+    counts: dict[str, int]  # every DayStatus value -> number of session days
     gaps: list[tuple[date, str]]  # PARTIAL, FAILED and PENDING days with the kinds that are not fetched
 
 
@@ -478,11 +480,28 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     commands = parser.add_subparsers(dest="command", required=True, metavar="command")
 
-    p = commands.add_parser("backfill", parents=[shared], help="fetch every weekday in a range not yet decided")
+    retry = argparse.ArgumentParser(add_help=False)
+    retry.add_argument(
+        "--retry-failed",
+        action="store_true",
+        help=f"also ask failed or absent files that were given up on after {MAX_ATTEMPTS} attempts",
+    )
+
+    p = commands.add_parser("backfill", parents=[shared, retry], help="fetch every session day in a range not yet decided")
     p.add_argument("--from", dest="start", type=_day_arg, required=True, metavar="YYYY-MM-DD")
     p.add_argument("--to", type=_day_or_today_arg, default="today", metavar="YYYY-MM-DD|today")
+    p.add_argument(
+        "--recheck-no-session", action="store_true", help="ask days already settled as no_session again"
+    )
+    p.add_argument(
+        "--max-no-session-streak",
+        type=_count_arg(1),
+        default=DEFAULT_MAX_NO_SESSION_STREAK,
+        metavar="N",
+        help=f"stop when more than N new no_session days come in a row (default {DEFAULT_MAX_NO_SESSION_STREAK})",
+    )
 
-    p = commands.add_parser("daily", parents=[shared], help="catch up the undecided weekdays of the last week")
+    p = commands.add_parser("daily", parents=[shared, retry], help="catch up the undecided session days of the last week")
     p.add_argument("--lookback-days", type=_count_arg(0), default=7, metavar="N")
 
     p = commands.add_parser("verify", parents=[shared], help="re-fetch held files and record changed bytes")
@@ -510,10 +529,65 @@ def _sqlite_url(path: Path) -> str:
     return "sqlite:///" + path.resolve().as_posix()
 
 
-def _open(root: Path, db: Path, transport: Transport, clock: Clock, sleep: Callable[[float], None]):
-    """Create the stores (and the database's directory) and return ``(archive, session_factory)``."""
+LOCK_NAME = "nse_archive.lock"
+
+
+def _check_root(root: Path) -> None:
     if root.exists() and not root.is_dir():
         raise _UsageError(f"--root {root} exists and is not a directory")
+
+
+@contextlib.contextmanager
+def _run_lock(root: Path, clock: Clock):
+    """Hold ``root/nse_archive.lock`` (created exclusively) for one run; another run holding it is a usage error.
+
+    The lock is removed when the run ends, however it ends (Ctrl-C, a refusal, an error). Directories created only to
+    hold the lock are removed again if they are still empty. A lock left by a killed run stays until deleted by hand.
+    """
+    _check_root(root)
+    created: list[Path] = []
+    missing = root
+    while not missing.exists():
+        created.append(missing)
+        missing = missing.parent
+    root.mkdir(parents=True, exist_ok=True)
+    lock = root / LOCK_NAME
+    try:
+        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        try:
+            recorded = _one_line(lock.read_text(encoding="ascii", errors="replace"), 80) or "no pid recorded"
+        except OSError:
+            recorded = "unreadable"
+        raise _UsageError(
+            f"another run holds the lock {lock} ({recorded}); delete that file only if no run is active"
+        ) from None
+    try:
+        started = clock().isoformat(timespec="seconds")
+        os.write(fd, f"pid {os.getpid()} started {started}\n".encode("ascii"))
+    finally:
+        os.close(fd)
+    try:
+        yield lock
+    finally:
+        try:
+            lock.unlink()
+        except OSError:
+            pass
+        for directory in created:  # deepest first
+            try:
+                directory.rmdir()
+            except OSError:
+                break
+
+
+def _open(root: Path, db: Path, transport: Transport, clock: Clock, sleep: Callable[[float], None]):
+    """Create the stores (and the database's directory) and return ``(archive, session_factory)``.
+
+    Relative paths are resolved here, so every path stored in the manifest and the event store is absolute.
+    """
+    root, db = root.resolve(), db.resolve()
+    _check_root(root)
     if db.is_dir():
         raise _UsageError(f"--db {db} is a directory, not a database file")
     try:
@@ -544,7 +618,8 @@ def main(
 ) -> int:
     """Run one command. Tests inject ``transport``, ``clock`` and ``sleep``; a real run builds them here.
 
-    Exit codes: 0 done, 2 usage, input or storage error, 3 stopped by a refusal from the server, 130 interrupted.
+    Exit codes: 0 done, 2 usage, input or storage error (or another run holds the lock), 3 stopped by a refusal
+    from the server or a circuit breaker, 130 interrupted.
     """
     parser = _build_parser()
     try:
@@ -560,12 +635,15 @@ def main(
     clock = clock or system_clock  # the one place the system clock is chosen
     today = clock().astimezone(IST).date()
     default_root, default_db = default_paths()
-    root, db = args.root or default_root, args.db or default_db
+    root, db = (args.root or default_root).resolve(), (args.db or default_db).resolve()
     try:
         if args.command == "status":
             return _status_command(args, root, db, clock, today)
         if args.command == "live-check":
-            return _live_check_command(args, transport, clock, sleep, today)
+            # live-check writes only to a temporary store, but it makes requests: it locks the default root so it
+            # never runs alongside a backfill against it
+            with _run_lock(default_root.resolve(), clock):
+                return _live_check_command(args, transport, clock, sleep, today)
         return _run_command(args, root, db, transport, clock, sleep, today)
     except _UsageError as exc:
         _say(f"error: {exc}")
@@ -587,15 +665,35 @@ def _run_command(args, root: Path, db: Path, transport, clock: Clock, sleep, tod
         end = today if args.to == "today" else args.to
         if args.start > end:
             raise _UsageError(f"--from {args.start:%Y-%m-%d} is after --to {end:%Y-%m-%d}")
-    archive, factory = _open(root, db, transport or UrllibTransport(), clock, sleep or time.sleep)
-    try:
-        if args.command == "backfill":
-            return _report_run(backfill(archive, args.start, end, today=today, progress=_print_day))
-        if args.command == "daily":
-            return _report_run(daily(archive, today=today, lookback_days=args.lookback_days, progress=_print_day))
-        return _report_verify(verify(archive, today=today, days=args.days))
-    finally:
-        _dispose(factory)
+    with _run_lock(root, clock):
+        archive, factory = _open(root, db, transport or UrllibTransport(), clock, sleep or time.sleep)
+        try:
+            if args.command == "backfill":
+                return _report_run(
+                    backfill(
+                        archive,
+                        args.start,
+                        end,
+                        today=today,
+                        progress=_print_day,
+                        retry_failed=args.retry_failed,
+                        recheck_no_session=args.recheck_no_session,
+                        max_no_session_streak=args.max_no_session_streak,
+                    )
+                )
+            if args.command == "daily":
+                return _report_run(
+                    daily(
+                        archive,
+                        today=today,
+                        lookback_days=args.lookback_days,
+                        progress=_print_day,
+                        retry_failed=args.retry_failed,
+                    )
+                )
+            return _report_verify(verify(archive, today=today, days=args.days))
+        finally:
+            _dispose(factory)
 
 
 def _print_day(report: DayReport) -> None:
@@ -604,13 +702,14 @@ def _print_day(report: DayReport) -> None:
 
 
 def _report_run(summary: RunSummary) -> int:
-    if summary.stopped_by_refusal:
+    stopped = summary.stopped_by_refusal or summary.stopped_by_breaker
+    if stopped:
         _say(summary.message)
     _say(
         f"processed {summary.days_processed} day(s): complete={summary.complete} no_session={summary.no_session} "
         f"partial={summary.partial} failed={summary.failed} pending={summary.pending}"
     )
-    return EXIT_REFUSED if summary.stopped_by_refusal else EXIT_OK
+    return EXIT_REFUSED if stopped else EXIT_OK
 
 
 def _report_verify(result: VerifyResult) -> int:
@@ -619,7 +718,7 @@ def _report_verify(result: VerifyResult) -> int:
     for problem in result.problems:
         _say(f"problem: {problem}")
     _say(result.message)
-    return EXIT_REFUSED if result.stopped_by_refusal else EXIT_OK
+    return EXIT_REFUSED if result.stopped_by_refusal or result.stopped_by_breaker else EXIT_OK
 
 
 def _status_command(args, root: Path, db: Path, clock: Clock, today: date) -> int:

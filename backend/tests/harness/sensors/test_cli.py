@@ -473,3 +473,210 @@ def test_the_data_directory_ignores_everything_except_its_own_gitignore():
 
     assert gitignore.is_file()
     assert gitignore.read_text(encoding="utf-8").splitlines() == ["*", "!.gitignore"]
+
+
+# ---- circuit breakers and their options --------------------------------------------------------------------------
+
+JULY = [date(2024, 7, d) for d in (1, 2, 3, 4, 5)]  # five weekdays, past the grace window on 2024-07-16
+LATE_CLOCK = ist(2024, 7, 16, 20, 0)
+
+
+def all_404(*days: date) -> ScriptedTransport:
+    transport = ScriptedTransport()
+    for day in days:
+        for kind in ALL_KINDS:
+            for fmt in formats_for(kind, day):
+                transport.serve(url_for(kind, fmt, day), not_found())
+    return transport
+
+
+def test_a_blanket_404_stops_the_run_with_exit_3(tmp_path: Path, capsys):
+    code = run(["backfill", "--from", "2024-07-01", "--to", "2024-07-05", FLAG], tmp_path, all_404(*JULY), now=LATE_CLOCK)
+
+    out = capsys.readouterr().out
+    assert code == 3
+    assert "no_session" in out and "--max-no-session-streak" in out
+    out.encode("ascii")
+
+
+def test_max_no_session_streak_allows_a_long_closure(tmp_path: Path, capsys):
+    argv = ["backfill", "--from", "2024-07-01", "--to", "2024-07-05", "--max-no-session-streak", "5", FLAG]
+
+    assert run(argv, tmp_path, all_404(*JULY), now=LATE_CLOCK) == 0
+    assert "no_session=5" in capsys.readouterr().out
+
+
+def test_recheck_no_session_and_retry_failed_are_accepted(tmp_path: Path, capsys):
+    argv = ["backfill", "--from", "2024-07-01", "--to", "2024-07-01", "--max-no-session-streak", "5", FLAG]
+    assert run(argv, tmp_path, all_404(JULY[0]), now=LATE_CLOCK) == 0
+    spy = SpyTransport()
+    assert run(argv, tmp_path, spy, now=LATE_CLOCK) == 0 and spy.calls == []  # a holiday is not asked again
+    capsys.readouterr()
+
+    transport = all_404(JULY[0])
+    assert run(argv + ["--recheck-no-session"], tmp_path, transport, now=LATE_CLOCK) == 0
+    assert transport.calls  # asked again
+    assert run(["daily", "--lookback-days", "0", "--retry-failed", FLAG], tmp_path, served(TUE)) == 0
+
+
+def test_ten_failed_files_in_a_row_exit_3_with_one_stop_line(tmp_path: Path, capsys):
+    transport = ScriptedTransport()
+    for day in JULY:
+        for kind in ALL_KINDS:
+            for fmt in formats_for(kind, day):
+                transport.serve(url_for(kind, fmt, day), Response(503, b""))
+
+    code = run(["backfill", "--from", "2024-07-01", "--to", "2024-07-05", FLAG], tmp_path, transport, now=LATE_CLOCK)
+
+    lines = capsys.readouterr().out.strip().splitlines()
+    assert code == 3
+    assert [line for line in lines if line.startswith("stopped:")] == [lines[-2]]
+    assert "10 files in a row" in lines[-2]
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "many"])
+def test_a_bad_max_no_session_streak_exits_2(value, tmp_path: Path):
+    argv = ["backfill", "--from", "2024-07-15", "--max-no-session-streak", value, FLAG]
+    assert run(argv, tmp_path, SpyTransport()) == 2
+    assert list(tmp_path.iterdir()) == []
+
+
+# ---- one run at a time -------------------------------------------------------------------------------------------
+
+LOCK_NAME = "nse_archive.lock"
+
+
+class LockSpy(ScriptedTransport):
+    """Records whether the lock file existed during each request; can raise on a chosen request."""
+
+    def __init__(self, lock: Path, raise_on_call: BaseException | None = None) -> None:
+        super().__init__()
+        self.lock = lock
+        self.seen_lock: list[bool] = []
+        self.raise_on_call = raise_on_call
+
+    def get(self, url: str) -> Response:
+        self.seen_lock.append(self.lock.is_file())
+        if self.raise_on_call is not None:
+            raise self.raise_on_call
+        return super().get(url)
+
+
+def lock_spy(tmp_path: Path, **kwargs) -> LockSpy:
+    spy = LockSpy(tmp_path / "root" / LOCK_NAME, **kwargs)
+    spy.serve_ok(MON)
+    return spy
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [["backfill", "--from", "2024-07-15", "--to", "2024-07-15", FLAG], ["daily", "--lookback-days", "1", FLAG]],
+    ids=["backfill", "daily"],
+)
+def test_the_lock_is_held_during_the_run_and_removed_after_it(argv, tmp_path: Path):
+    spy = lock_spy(tmp_path)
+    for kind in ALL_KINDS:
+        for fmt in formats_for(kind, TUE):
+            spy.serve(url_for(kind, fmt, TUE), not_found())
+
+    assert run(argv, tmp_path, spy) == 0
+
+    assert spy.seen_lock and all(spy.seen_lock)
+    assert not (tmp_path / "root" / LOCK_NAME).exists()
+
+
+def test_verify_holds_the_lock(tmp_path: Path):
+    assert run(["backfill", "--from", "2024-07-15", "--to", "2024-07-15", FLAG], tmp_path, served(MON)) == 0
+    spy = lock_spy(tmp_path)
+
+    assert run(["verify", "--days", "2", FLAG], tmp_path, spy) == 0
+    assert spy.seen_lock and all(spy.seen_lock)
+    assert not (tmp_path / "root" / LOCK_NAME).exists()
+
+
+@pytest.mark.parametrize(
+    ("error", "code"),
+    [(KeyboardInterrupt(), 130), (None, 3)],
+    ids=["ctrl-c", "refusal"],
+)
+def test_the_lock_is_removed_after_ctrl_c_and_after_a_refusal(error, code, tmp_path: Path):
+    spy = lock_spy(tmp_path, raise_on_call=error)
+    if error is None:
+        spy.serve(url_for(FileKind.CASH, FileFormat.NEW, MON), Response(429, b""))
+
+    assert run(["backfill", "--from", "2024-07-15", "--to", "2024-07-15", FLAG], tmp_path, spy) == code
+    assert spy.seen_lock and all(spy.seen_lock)
+    assert not (tmp_path / "root" / LOCK_NAME).exists()
+
+
+def test_a_second_run_exits_2_naming_the_lock_and_its_pid_and_leaves_it_alone(tmp_path: Path, capsys):
+    lock = tmp_path / "root" / LOCK_NAME
+    lock.parent.mkdir()
+    lock.write_text("pid 4242\n", encoding="ascii")
+    spy = SpyTransport()
+
+    code = run(["backfill", "--from", "2024-07-15", "--to", "2024-07-15", FLAG], tmp_path, spy)
+
+    out = capsys.readouterr().out
+    assert code == 2 and spy.calls == []
+    assert str(lock) in out and "4242" in out and "only if no run is active" in out
+    assert len(out.strip().splitlines()) == 1
+    assert lock.read_text(encoding="ascii") == "pid 4242\n"  # another run's lock is never removed
+    assert not (tmp_path / "db").exists()
+
+
+def test_status_takes_no_lock_and_runs_while_one_is_held(tmp_path: Path, capsys):
+    assert run(["backfill", "--from", "2024-07-15", "--to", "2024-07-15", FLAG], tmp_path, served(MON)) == 0
+    lock = tmp_path / "root" / LOCK_NAME
+    lock.write_text("pid 4242\n", encoding="ascii")
+    capsys.readouterr()
+
+    assert run(["status", "--from", "2024-07-15", "--to", "2024-07-15"], tmp_path, SpyTransport()) == 0
+    assert "complete=1" in capsys.readouterr().out
+    assert lock.read_text(encoding="ascii") == "pid 4242\n"
+
+
+def test_live_check_locks_the_default_root(tmp_path: Path, monkeypatch):
+    root, db = tmp_path / "default_root", tmp_path / "default_db" / "store.db"
+    monkeypatch.setattr(nse_commands, "default_paths", lambda: (root, db))
+    spy = LockSpy(root / LOCK_NAME)
+    spy.serve_ok(MON)
+
+    code = main(["live-check", "--date", "2024-07-15", FLAG], transport=spy, clock=lambda: CLOCK_TIME, sleep=never_sleep)
+
+    assert code == 0
+    assert spy.seen_lock and all(spy.seen_lock)
+    assert not root.exists()  # the lock and the directory it needed are gone again
+
+
+def test_live_check_exits_2_while_a_run_holds_the_default_root(tmp_path: Path, monkeypatch, capsys):
+    root, db = tmp_path / "default_root", tmp_path / "default_db" / "store.db"
+    monkeypatch.setattr(nse_commands, "default_paths", lambda: (root, db))
+    root.mkdir()
+    (root / LOCK_NAME).write_text("pid 77\n", encoding="ascii")
+    spy = SpyTransport()
+
+    code = main(["live-check", "--date", "2024-07-15", FLAG], transport=spy, clock=lambda: CLOCK_TIME, sleep=never_sleep)
+
+    assert code == 2 and spy.calls == []
+    assert "77" in capsys.readouterr().out
+
+
+# ---- relative paths ----------------------------------------------------------------------------------------------
+
+
+def test_a_relative_root_and_db_are_stored_as_absolute_paths(tmp_path: Path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+
+    code = main(
+        ["backfill", "--from", "2024-07-15", "--to", "2024-07-15", "--root", "rel_root", "--db", "rel_db/s.db", FLAG],
+        transport=served(MON),
+        clock=lambda: CLOCK_TIME,
+        sleep=never_sleep,
+    )
+
+    assert code == 0
+    store = ArchiveStore(tmp_path / "rel_root", make_session_factory("sqlite:///" + (tmp_path / "rel_db" / "s.db").as_posix()))
+    rows = store.rows(MON, MON)
+    assert rows and all(Path(r.path).is_absolute() for r in rows)
+    assert all(Path(r.path).is_relative_to(tmp_path / "rel_root") for r in rows)
