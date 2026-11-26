@@ -8,9 +8,9 @@ from pathlib import Path
 
 import pytest
 
-from harness.sensors.nse_archive import MAX_ATTEMPTS, DayReport, DayStatus
+from harness.sensors.nse_archive import MAX_ATTEMPTS, DayReport, DayStatus, FileOutcome
 from harness.sensors.nse_archive_store import DayState
-from harness.sensors.nse_catalog import FileFormat, FileKind, formats_for, url_for
+from harness.sensors.nse_catalog import SMALL_KINDS, FileFormat, FileKind, formats_for, url_for
 from harness.sensors.nse_commands import (
     DEFAULT_MAX_NO_SESSION_STREAK,
     MAX_CONSECUTIVE_FAILURES,
@@ -19,6 +19,8 @@ from harness.sensors.nse_commands import (
     RunSummary,
     StatusReport,
     VerifyResult,
+    _Breaker,
+    _Tripped,
     backfill,
     daily,
     status,
@@ -620,6 +622,63 @@ def test_a_success_of_that_kind_resets_its_parse_failure_count(rig: Rig):
 
     assert not summary.stopped_by_breaker
     assert summary.days_processed == 6
+
+
+@pytest.mark.parametrize(
+    "neutral",
+    [FileOutcome.HELD, FileOutcome.REPARSED, FileOutcome.REPARSE_FAILED, FileOutcome.NOT_FOUND, FileOutcome.CAPPED,
+     FileOutcome.BEFORE_CLOSE],
+)
+def test_an_outcome_with_no_successful_request_neither_counts_nor_resets(neutral):
+    breaker = _Breaker()
+    for _ in range(MAX_CONSECUTIVE_FAILURES - 1):
+        breaker.record(MON, FileKind.INDEX_CLOSE, FileFormat.PLAIN, FileOutcome.TRANSIENT, "503")
+    breaker.record(MON, FileKind.INDEX_CLOSE, FileFormat.PLAIN, neutral, "")
+
+    with pytest.raises(_Tripped):
+        breaker.record(MON, FileKind.INDEX_CLOSE, FileFormat.PLAIN, FileOutcome.TRANSIENT, "503")
+
+
+@pytest.mark.parametrize("neutral", [FileOutcome.HELD, FileOutcome.REPARSED])
+def test_a_held_or_re_parsed_file_does_not_reset_the_format_failure_count(neutral):
+    breaker = _Breaker()
+    for _ in range(MAX_FORMAT_FAILURE_DAYS - 1):
+        breaker.record(MON, FileKind.INDEX_CLOSE, FileFormat.PLAIN, FileOutcome.PARSE_FAILED, "bad")
+        breaker.record(MON, FileKind.CASH, FileFormat.NEW, FileOutcome.FETCHED, "")  # keeps the other count low
+    breaker.record(MON, FileKind.INDEX_CLOSE, FileFormat.PLAIN, neutral, "")
+
+    with pytest.raises(_Tripped, match="index_close"):
+        breaker.record(MON, FileKind.INDEX_CLOSE, FileFormat.PLAIN, FileOutcome.PARSE_FAILED, "bad")
+
+
+def test_a_rerun_over_partial_days_during_an_outage_still_stops(rig: Rig):
+    days = JULY + [MON, TUE]
+    for day in days:  # first run: the zips arrive, the small files fail; a fetched file resets the count each day
+        rig.transport.serve_ok(day, FileKind.CASH, FileKind.FNO)
+        serve_status(rig, day, 503, *SMALL_KINDS)
+    assert not backfill(rig.archive, days[0], days[-1], today=TODAY).stopped_by_breaker
+    rig.transport.calls.clear()
+
+    # the rerun: the zips are held (no request), only the small files are asked and keep failing
+    summary = backfill(rig.archive, days[0], days[-1], today=TODAY)
+
+    assert summary.stopped_by_breaker
+    assert len(distinct_calls(rig)) == MAX_CONSECUTIVE_FAILURES  # 2 per day: stopped after five days
+    assert not set(urls(days[5])) & set(rig.transport.calls)
+
+
+def test_identical_bytes_in_verify_are_a_successful_request_and_reset_the_count(tmp_path: Path):
+    rig = Rig(tmp_path, ist(2024, 7, 18, 7, 30))
+    for day in JULY:
+        rig.transport.serve_ok(day)
+    backfill(rig.archive, JULY[0], JULY[-1], today=TODAY)
+    for day in JULY:  # three of every day's four re-checks fail; index close comes back identical
+        serve_status(rig, day, 503, FileKind.CASH, FileKind.FNO, FileKind.PARTICIPANT_OI)
+
+    result = verify(rig.archive, today=JULY[-1], days=5)
+
+    assert not result.stopped_by_breaker  # 15 failures, never more than 3 in a row
+    assert result.checked == 5
 
 
 def test_daily_has_the_same_breaker(rig: Rig):

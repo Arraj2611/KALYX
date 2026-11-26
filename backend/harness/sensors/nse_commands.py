@@ -8,10 +8,11 @@ and names the date and URL; the manifest already holds everything fetched before
 this one stopped.
 
 Circuit breakers (backfill, daily and verify) also end a run, with a one-line message:
-- ``MAX_CONSECUTIVE_FAILURES`` failed files (transient, invalid, unparseable, unregistrable) with no fetched or held
-  file in between; a 404 neither counts nor resets;
-- one (kind, format) failing validation or parsing on ``MAX_FORMAT_FAILURE_DAYS`` days in a row (a success of that
-  kind and format resets it);
+- ``MAX_CONSECUTIVE_FAILURES`` failed files (transient, invalid, unparseable, unregistrable) with no successful
+  request in between (a file fetched, or in verify a re-fetch that succeeded); a 404 neither counts nor resets, and
+  neither does a file that needed no request (held, re-parsed from disk, capped, before the close);
+- one (kind, format) failing validation or parsing on ``MAX_FORMAT_FAILURE_DAYS`` days in a row (a successful
+  request of that kind and format resets it);
 - more than ``max_no_session_streak`` newly resolved NO_SESSION days in a row (backfill and daily; any day with a
   held file resets it). The days of that streak are put back to pending, so a blanket 404 never settles history as
   holidays: the next ordinary run asks them again.
@@ -66,7 +67,10 @@ MAX_CONSECUTIVE_FAILURES = 10  # failed files in a row, with no fetched or held 
 MAX_FORMAT_FAILURE_DAYS = 5  # one (kind, format) failing validation or parsing this many days in a row ends the run
 DEFAULT_MAX_NO_SESSION_STREAK = 4  # more newly resolved no-session days in a row than this end the run
 
-_SUCCESSES = (FileOutcome.FETCHED, FileOutcome.HELD, FileOutcome.REPARSED)
+# Only a request that succeeded resets the breakers. A held or re-parsed file made no request, so it says nothing
+# about whether the archive is up: counting it as a success would let a rerun over partial days hammer an archive
+# that is down. In verify, a re-fetch that came back identical is a successful request and is reported as FETCHED.
+_SUCCESSES = (FileOutcome.FETCHED,)
 _FAILURES = (FileOutcome.TRANSIENT, FileOutcome.INVALID, FileOutcome.PARSE_FAILED, FileOutcome.UNREGISTRABLE)
 _CONTENT_FAILURES = (FileOutcome.INVALID, FileOutcome.PARSE_FAILED)
 _PARSERS = {
@@ -137,7 +141,7 @@ class _Breaker:
             self._failures = 0
             self._content_failures[key] = 0
             return
-        if outcome not in _FAILURES:  # a 404, a capped or not-yet-closed day, a re-parse from disk: no request failed
+        if outcome not in _FAILURES:  # a 404, or no request at all (held, re-parsed, capped, before the close)
             return
         self._failures += 1
         label = f"{kind.value} ({fmt.value}) {day:%Y-%m-%d}"
@@ -302,7 +306,7 @@ def verify(archive: NseArchive, *, today: date, days: int) -> VerifyResult:
             return VerifyResult(revisions, checked, problems, True, message)
         except _Tripped as exc:
             return VerifyResult(revisions, checked, problems, False, str(exc), stopped_by_breaker=True)
-        if outcome in _SUCCESSES or outcome is FileOutcome.PARSE_FAILED:
+        if outcome in (FileOutcome.FETCHED, FileOutcome.PARSE_FAILED):
             checked += 1
     return VerifyResult(revisions, checked, problems, False, f"verified {checked} file(s), {len(revisions)} revision(s)")
 
@@ -316,7 +320,7 @@ def _verify_one(archive: NseArchive, row, url: str, result, label: str, revision
         return FileOutcome.TRANSIENT, f"{url}: {result.detail}"
     new_sha = hashlib.sha256(result.body).hexdigest()
     if new_sha == row.sha256:
-        return FileOutcome.HELD, ""
+        return FileOutcome.FETCHED, ""  # the re-fetch succeeded and matched: a successful request for the breaker
     try:
         revision, parse_problem = _record_revision(
             archive, row.kind, row.fmt, row.day, row.sha256 or "", url, result.body

@@ -188,8 +188,10 @@ database) prints one `error:` line and also exits 2; the manifest stays consiste
 possible, so the first live run is an explicit decision by the owner. The throttle is conservative: one request per
 second plus jitter, three attempts with backoff, and the run stops at the first refusal (HTTP 401, 403 or 429 after
 the transport's re-warm and the backoff), printing the date and URL and whether the cookie warm-up was itself
-refused. Circuit breakers also stop a run with exit 3: 10 failed files in a row with no fetched or held file in
-between (a 404 neither counts nor resets), or one kind and format failing validation or parsing on 5 days in a row.
+refused. Circuit breakers also stop a run with exit 3: 10 failed files in a row with no successful request in
+between (a file fetched, or in `verify` a re-fetch that succeeded; a 404 neither counts nor resets, and neither does a
+file that needed no request, such as a held file or one re-parsed from disk), or one kind and format failing
+validation or parsing on 5 days in a row.
 The manifest keeps everything fetched before a stop.
 
 Request estimate (computed from the catalog, not measured): 2019-01-01 to 2026-11-26 has 2,073 session days
