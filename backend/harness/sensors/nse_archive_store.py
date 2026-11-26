@@ -317,6 +317,19 @@ class ArchiveStore:
             row.last_detail = detail
             session.commit()
 
+    def settle(self, kind: FileKind, fmt: FileFormat, day: date, *, detail: str) -> None:
+        """Set a PENDING row to ABSENT without counting an attempt (its request was already counted when marked).
+
+        Any other state is left alone: a row fetched or failed since is never turned into an absence.
+        """
+        with self._session_factory() as session:
+            row = self._find(session, kind, fmt, day)
+            if row is None or row.state != DayState.PENDING.value:
+                return
+            row.state = DayState.ABSENT.value
+            row.last_detail = detail
+            session.commit()
+
     def get(self, kind: FileKind, fmt: FileFormat, day: date) -> Optional[ManifestRow]:
         with self._session_factory() as session:
             row = self._find(session, kind, fmt, day)

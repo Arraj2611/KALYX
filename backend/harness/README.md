@@ -139,7 +139,8 @@ Commands, all from `backend/`:
 ```
 python -m harness.sensors.nse_commands backfill --from 2019-01-01 [--to YYYY-MM-DD|today] [--retry-failed]
     [--recheck-no-session] [--max-no-session-streak 4] --accept-unreviewed-terms
-python -m harness.sensors.nse_commands daily [--lookback-days 7] [--retry-failed] --accept-unreviewed-terms
+python -m harness.sensors.nse_commands daily [--lookback-days 7] [--retry-failed] [--max-no-session-streak 4]
+    --accept-unreviewed-terms
 python -m harness.sensors.nse_commands verify --days N --accept-unreviewed-terms
 python -m harness.sensors.nse_commands live-check --date YYYY-MM-DD --accept-unreviewed-terms
 python -m harness.sensors.nse_commands status [--from YYYY-MM-DD] [--to YYYY-MM-DD|today]
@@ -152,9 +153,11 @@ The days iterated are the weekdays plus a short list of weekend trading sessions
 confirmed, a wrong date costs a few 404s and shows as NO_SESSION). A day whose 15:30 IST close is still ahead of the
 clock is not requested.
 `backfill` and `daily` skip days already COMPLETE or NO_SESSION and resume from the manifest, so a stopped run can be
-repeated. `daily` is meant for the evening (after about 19:30 IST) and re-checks the session days
-within the last `--lookback-days` calendar days (default 7, so 5 or 6 weekdays), so a missed evening is repaired by
-the next run. `verify` re-fetches the held files of the last N session days and records any
+repeated. `daily` is meant for the evening (after about 19:30 IST) and catches up every undecided session day since
+the last COMPLETE day in the manifest, and at least those of the last `--lookback-days` calendar days (default 7, so
+5 or 6 weekdays): it starts at whichever of the two is earlier (the lookback alone before any day is complete), so
+any number of missed evenings is repaired by the next run. It never asks a day after today, nor today before its
+close. `verify` re-fetches the held files of the last N session days and records any
 whose bytes changed as a revision (a new item, never an overwrite). `live-check` fetches one day into a temporary
 store that is deleted afterwards and prints one line per kind and format (outcome, bytes, sha256 prefix, state); it
 writes nothing under the default root. `status` reads the manifest only: it makes no request and never creates the
@@ -168,11 +171,17 @@ asked again once it has 5 attempts (`MAX_ATTEMPTS`); `--retry-failed` asks those
 gaps, marked `gave up after 5 attempts`. Pending rows (transient failures, anything inside the window) are never
 capped.
 
-**Holidays and blanket 404s.** A run that settles more than 4 new NO_SESSION days in a row (a day with a held file
-resets the count) stops with exit 3, because a blanket 404 is likelier than a closure; those days go back to pending
-and the next ordinary run asks them again. For a genuine long closure, `backfill --max-no-session-streak N` raises the
-threshold. `backfill --recheck-no-session` asks days already settled as NO_SESSION again (for example after a
-blanket 404 was settled before this check existed).
+**Holidays and blanket 404s.** A day whose small files both 404 past the grace window is NO_SESSION, but a run
+settles it only once it vouches for it: when a later day in the same run has a held file, or when the run ends
+normally. A run that ends early for any reason (a refusal, a breaker, Ctrl-C, a storage error, even a kill) leaves
+those days pending, and the next run asks them again. If a day would make more than 4 session days in a row
+NO_SESSION, counted in the manifest across runs (days settled by earlier runs and the listed weekend sessions count),
+the run stops with exit 3, because a blanket 404 is likelier than a closure; none of that run of days stays settled.
+With nightly `daily` runs during a blanket 404, the first four aging days settle, the fifth stops the run and
+reopens them, and every later night stops again and settles nothing. For a genuine long closure,
+`--max-no-session-streak N` (on `backfill` and `daily`) raises the threshold; a later run that adds a day next to
+such a closure counts the whole run of days against its own threshold. `backfill --recheck-no-session` asks days
+already settled as NO_SESSION again (for example after a blanket 404 was settled before this check existed).
 
 **One run at a time.** `backfill`, `daily` and `verify` hold a lock file, `nse_archive.lock`, in the archive root for
 the whole run (`live-check` locks the default root); `status` takes no lock. A second run exits 2 naming the lock file

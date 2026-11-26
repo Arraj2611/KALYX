@@ -13,9 +13,18 @@ Circuit breakers (backfill, daily and verify) also end a run, with a one-line me
   neither does a file that needed no request (held, re-parsed from disk, capped, before the close);
 - one (kind, format) failing validation or parsing on ``MAX_FORMAT_FAILURE_DAYS`` days in a row (a successful
   request of that kind and format resets it);
-- more than ``max_no_session_streak`` newly resolved NO_SESSION days in a row (backfill and daily; any day with a
-  held file resets it). The days of that streak are put back to pending, so a blanket 404 never settles history as
-  holidays: the next ordinary run asks them again.
+- a day that would be NO_SESSION making a run of more than ``max_no_session_streak`` contiguous NO_SESSION session
+  days (backfill and daily). The run is counted in the manifest, across runs: days settled earlier count, as do this
+  run's not-yet-settled ones and the listed weekend sessions. Every settled day of that run is put back to pending,
+  so a blanket 404 never settles history as holidays: the next ordinary run asks them again, and stops again while
+  the 404s go on.
+
+A NO_SESSION day is only settled once the run vouches for it: when a later day in the same run has a held file, or
+when the run ends normally. Until then its 404s past the grace window stay pending, so a run that ends early in any
+way (a refusal, a breaker, Ctrl-C, an error, or a kill with no cleanup) leaves those days to be asked again.
+
+``daily`` covers every session day from the earlier of ``today - lookback_days`` and the day after the last
+COMPLETE day in the manifest, through today.
 
 ``verify`` re-fetches files that are already held and records changed bytes as revisions. ``status`` reads the
 manifest only.
@@ -190,15 +199,36 @@ def daily(
     lookback_days: int = 7,
     progress: Callable[[DayReport], None] | None = None,
     retry_failed: bool = False,
+    max_no_session_streak: int = DEFAULT_MAX_NO_SESSION_STREAK,
 ) -> RunSummary:
-    """Catch up every undecided session day from ``today - lookback_days`` through ``today``."""
+    """Catch up every undecided session day since the last complete day, and at least the last ``lookback_days``.
+
+    The run starts at the earlier of ``today - lookback_days`` and the day after the last COMPLETE day in the
+    manifest (the lookback alone when no day is complete yet), and ends at ``today``; a day whose close is still
+    ahead of the clock is not requested.
+    """
+    start = today - timedelta(days=lookback_days)
+    last_complete = _last_complete_day(archive, today)
+    if last_complete is not None:
+        start = min(start, last_complete + timedelta(days=1))
     return _run(
         archive,
-        session_days(today - timedelta(days=lookback_days), today),
+        session_days(start, today),
         today=today,
         progress=progress,
         retry_failed=retry_failed,
+        max_no_session_streak=max_no_session_streak,
     )
+
+
+def _last_complete_day(archive: NseArchive, today: date) -> date | None:
+    """The latest day up to ``today`` whose every kind is fetched, from the manifest; None if there is none."""
+    fetched_days = sorted({r.day for r in archive.store.rows(date.min, today) if r.state is DayState.FETCHED},
+                          reverse=True)
+    for day in fetched_days:
+        if archive.day_status(day, today) is DayStatus.COMPLETE:
+            return day
+    return None
 
 
 def _run(
@@ -211,14 +241,33 @@ def _run(
     recheck_no_session: bool = False,
     max_no_session_streak: int = DEFAULT_MAX_NO_SESSION_STREAK,
 ) -> RunSummary:
-    counts = {status: 0 for status in DayStatus}
-    processed = 0
+    """Fetch each undecided day; settle a no_session day only once the run vouches for it.
+
+    Every day is fetched with ``defer_absent``: its past-window 404s stay PENDING until the run settles them. A day
+    that would not be no_session is settled at once. A day that would be no_session is first checked against the
+    run of contiguous no_session session days around it (settled ones from the manifest, and this run's unsettled
+    ones); more than ``max_no_session_streak`` stops the run and reopens every settled day of that run. Otherwise the
+    day waits, unsettled, until a day with a held file comes or the run ends normally, and only then is settled.
+    So a run that ends early in any way (a refusal, a breaker, Ctrl-C, an error, a kill) leaves none of its trailing
+    no_session days settled, and the manifest never holds a longer run of no_session days than the threshold allows
+    when it was settled.
+    """
+    processed: list[date] = []
     breaker = _Breaker()
-    streak: list[date] = []  # newly resolved NO_SESSION days in a row
+    waiting: list[date] = []  # judged no_session in this run, not settled yet
+
+    def settle_waiting() -> None:
+        for waiting_day in waiting:
+            archive.settle_deferred(waiting_day)
+        waiting.clear()
+
+    def stop(refused: bool, message: str, *, tripped: bool = False) -> RunSummary:
+        return _summary(archive, processed, today, refused, message, breaker=tripped)
+
     for day in days:
         before = archive.day_status(day, today)
         if before is DayStatus.COMPLETE:
-            streak.clear()  # a held day between two holidays: they are not one long closure
+            settle_waiting()  # a held day after them: they are not one long closure
             continue
         if before is DayStatus.NO_SESSION and not recheck_no_session:
             continue
@@ -228,41 +277,72 @@ def _run(
                 # a re-checked holiday's absent rows are asked whatever their attempts
                 retry_failed=retry_failed or before is DayStatus.NO_SESSION,
                 on_file=lambda kind, fmt, outcome, detail, day=day: breaker.record(day, kind, fmt, outcome, detail),
+                defer_absent=True,
             )
         except RefusedError as exc:
-            message = f"stopped: the archive refused the request while fetching {day:%Y-%m-%d}: {exc}"
-            return _summary(processed, counts, True, message)
+            return stop(True, f"stopped: the archive refused the request while fetching {day:%Y-%m-%d}: {exc}")
         except _Tripped as exc:
-            return _summary(processed, counts, False, str(exc), breaker=True)
-        processed += 1
-        after = archive.day_status(day, today)
-        counts[after] += 1
+            return stop(False, str(exc), tripped=True)
+        processed.append(day)
         if progress is not None:
             progress(report)
-        if after is DayStatus.NO_SESSION:
-            streak.append(day)
-            if len(streak) > max_no_session_streak:
-                detail = f"404 in a run of {len(streak)} no_session days: not settled, asked again on the next run"
-                for held_back in streak:
-                    archive.reopen(held_back, detail)
-                counts[DayStatus.NO_SESSION] -= len(streak)
-                counts[DayStatus.PENDING] += len(streak)
+        if archive.day_status(day, today, as_settled=True) is DayStatus.NO_SESSION:
+            block = _no_session_block(archive, day, today, set(waiting))
+            if len(block) > max_no_session_streak:
+                detail = f"404 in a run of {len(block)} no_session days: not settled, asked again on the next run"
+                for held_back in block:
+                    archive.reopen(held_back, detail)  # the settled ones; this run's waiting days never were
                 message = (
-                    f"stopped: {len(streak)} days in a row ({streak[0]:%Y-%m-%d} to {streak[-1]:%Y-%m-%d}) came out "
-                    f"no_session, more than {max_no_session_streak}; a blanket 404 is likelier than a closure, so they "
-                    "stay pending and the next run asks again (for a real long closure use --max-no-session-streak)"
+                    f"stopped: {len(block)} session days in a row ({block[0]:%Y-%m-%d} to {block[-1]:%Y-%m-%d}) "
+                    f"are no_session, more than {max_no_session_streak}; a blanket 404 is likelier than a closure, so "
+                    "none of them stays settled and the next run asks again (for a real long closure use "
+                    "--max-no-session-streak)"
                 )
-                return _summary(processed, counts, False, message, breaker=True)
-        elif any(state is DayState.FETCHED for state in archive.kind_states(day).values()):
-            streak.clear()
-    return _summary(processed, counts, False, f"processed {processed} day(s)")
+                return stop(False, message, tripped=True)
+            waiting.append(day)
+            continue
+        archive.settle_deferred(day)  # not a holiday: its absent files are settled now
+        if any(state is DayState.FETCHED for state in archive.kind_states(day).values()):
+            settle_waiting()
+    settle_waiting()
+    return stop(False, f"processed {len(processed)} day(s)")
+
+
+def _no_session_block(archive: NseArchive, day: date, today: date, waiting: set[date]) -> list[date]:
+    """The contiguous session days around ``day`` that are no_session: settled in the manifest, or waiting."""
+
+    def counts(other: date) -> bool:
+        return other in waiting or archive.day_status(other, today) is DayStatus.NO_SESSION
+
+    block = [day]
+    other = _step(day, -1)
+    while counts(other):
+        block.insert(0, other)
+        other = _step(other, -1)
+    other = _step(day, 1)
+    while other <= today and counts(other):
+        block.append(other)
+        other = _step(other, 1)
+    return block
+
+
+def _step(day: date, direction: int) -> date:
+    """The next session day before (-1) or after (1) ``day``."""
+    other = day + timedelta(days=direction)
+    while not is_session_candidate(other):
+        other += timedelta(days=direction)
+    return other
 
 
 def _summary(
-    processed: int, counts: dict[DayStatus, int], refused: bool, message: str, *, breaker: bool = False
+    archive: NseArchive, processed: list[date], today: date, refused: bool, message: str, *, breaker: bool = False
 ) -> RunSummary:
+    """Counts of the processed days' statuses as the manifest holds them now (an unsettled day counts as pending)."""
+    counts = {status: 0 for status in DayStatus}
+    for day in processed:
+        counts[archive.day_status(day, today)] += 1
     return RunSummary(
-        days_processed=processed,
+        days_processed=len(processed),
         complete=counts[DayStatus.COMPLETE],
         no_session=counts[DayStatus.NO_SESSION],
         partial=counts[DayStatus.PARTIAL],
@@ -491,21 +571,30 @@ def _build_parser() -> argparse.ArgumentParser:
         help=f"also ask failed or absent files that were given up on after {MAX_ATTEMPTS} attempts",
     )
 
-    p = commands.add_parser("backfill", parents=[shared, retry], help="fetch every session day in a range not yet decided")
+    streak = argparse.ArgumentParser(add_help=False)
+    streak.add_argument(
+        "--max-no-session-streak",
+        type=_count_arg(1),
+        default=DEFAULT_MAX_NO_SESSION_STREAK,
+        metavar="N",
+        help="stop, and settle none of them, when more than N session days in a row would be no_session "
+        f"(default {DEFAULT_MAX_NO_SESSION_STREAK}); raise it for a genuine long closure",
+    )
+
+    p = commands.add_parser(
+        "backfill", parents=[shared, retry, streak], help="fetch every session day in a range not yet decided"
+    )
     p.add_argument("--from", dest="start", type=_day_arg, required=True, metavar="YYYY-MM-DD")
     p.add_argument("--to", type=_day_or_today_arg, default="today", metavar="YYYY-MM-DD|today")
     p.add_argument(
         "--recheck-no-session", action="store_true", help="ask days already settled as no_session again"
     )
-    p.add_argument(
-        "--max-no-session-streak",
-        type=_count_arg(1),
-        default=DEFAULT_MAX_NO_SESSION_STREAK,
-        metavar="N",
-        help=f"stop when more than N new no_session days come in a row (default {DEFAULT_MAX_NO_SESSION_STREAK})",
-    )
 
-    p = commands.add_parser("daily", parents=[shared, retry], help="catch up the undecided session days of the last week")
+    p = commands.add_parser(
+        "daily",
+        parents=[shared, retry, streak],
+        help="catch up the undecided session days since the last complete day (at least the last week)",
+    )
     p.add_argument("--lookback-days", type=_count_arg(0), default=7, metavar="N")
 
     p = commands.add_parser("verify", parents=[shared], help="re-fetch held files and record changed bytes")
@@ -702,6 +791,7 @@ def _run_command(args, root: Path, db: Path, transport, clock: Clock, sleep, tod
                         lookback_days=args.lookback_days,
                         progress=_print_day,
                         retry_failed=args.retry_failed,
+                        max_no_session_streak=args.max_no_session_streak,
                     )
                 )
             return _report_verify(verify(archive, today=today, days=args.days))

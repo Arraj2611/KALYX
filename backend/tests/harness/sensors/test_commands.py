@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import hashlib
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
+from sqlalchemy.exc import OperationalError
 
 from harness.sensors.nse_archive import MAX_ATTEMPTS, DayReport, DayStatus, FileOutcome
 from harness.sensors.nse_archive_store import DayState
-from harness.sensors.nse_catalog import SMALL_KINDS, FileFormat, FileKind, formats_for, url_for
+from harness.sensors.nse_catalog import IST, SMALL_KINDS, FileFormat, FileKind, formats_for, session_days, url_for
 from harness.sensors.nse_commands import (
     DEFAULT_MAX_NO_SESSION_STREAK,
     MAX_CONSECUTIVE_FAILURES,
@@ -764,6 +765,326 @@ def test_recheck_no_session_asks_settled_holidays_again(rig: Rig):
 
     assert sorted(rig.transport.calls) == sorted(urls(MON))
     assert summary.complete == 1
+
+
+# ---- invariant A: a run that ends early leaves no unvouched holiday settled -------------------------------------
+
+
+def no_session_days(rig: Rig, days, today: date = TODAY) -> list[date]:
+    return [day for day in days if rig.archive.day_status(day, today) is DayStatus.NO_SESSION]
+
+
+def longest_settled_run(rig: Rig, start: date, end: date, today: date) -> int:
+    longest = current = 0
+    for day in session_days(start, end):
+        current = current + 1 if rig.archive.day_status(day, today) is DayStatus.NO_SESSION else 0
+        longest = max(longest, current)
+    return longest
+
+
+class Interrupt(BaseException):
+    """Stands in for Ctrl-C or a kill: nothing in the commands catches it."""
+
+
+class RaisingOn:
+    """Wraps the transport: raises ``error`` on the first request for ``url``."""
+
+    def __init__(self, rig: Rig, url: str, error: BaseException) -> None:
+        self.inner, self.url, self.error = rig.transport, url, error
+
+    def get(self, url: str) -> Response:
+        if url == self.url:
+            raise self.error
+        return self.inner.get(url)
+
+
+def _end_by_refusal(rig: Rig, day: date):
+    rig.transport.serve(url_for(FileKind.CASH, FileFormat.NEW, day), Response(429, b""))
+    return lambda: backfill(rig.archive, JULY[0], JULY[-1], today=TODAY)
+
+
+def _end_by_ctrl_c(rig: Rig, day: date):
+    rig.transport.serve_ok(day)
+    rig.archive.fetcher._transport = RaisingOn(rig, url_for(FileKind.CASH, FileFormat.NEW, day), KeyboardInterrupt())
+
+    def go():
+        with pytest.raises(KeyboardInterrupt):
+            backfill(rig.archive, JULY[0], JULY[-1], today=TODAY)
+
+    return go
+
+
+def _end_by_storage_error(rig: Rig, day: date):
+    rig.transport.serve_ok(day)
+
+    def save_file(kind, fmt, day_, body):
+        raise OperationalError("INSERT INTO nse_manifest ...", {}, Exception("database is locked"))
+
+    rig.store.save_file = save_file
+
+    def go():
+        with pytest.raises(OperationalError):
+            backfill(rig.archive, JULY[0], JULY[-1], today=TODAY)
+
+    return go
+
+
+@pytest.mark.parametrize("ending", [_end_by_refusal, _end_by_ctrl_c, _end_by_storage_error],
+                         ids=["refusal", "ctrl-c", "storage-error"])
+def test_days_judged_no_session_before_an_early_end_stay_pending(ending, rig: Rig):
+    serve_missing(rig, JULY[0])
+    serve_missing(rig, JULY[1])
+    go = ending(rig, JULY[2])
+
+    result = go()
+
+    assert no_session_days(rig, JULY) == []
+    for day in JULY[:2]:
+        assert rig.archive.day_status(day, TODAY) is DayStatus.PENDING
+    if result is not None:
+        assert result.no_session == 0 and result.pending == 2
+
+
+def test_a_breaker_trip_during_an_outage_settles_no_holidays(rig: Rig):
+    # the outage of the finding: the small files 404 while the zips answer 503
+    for day in JULY:
+        serve_missing(rig, day)
+        serve_status(rig, day, 503, FileKind.CASH, FileKind.FNO)
+
+    summary = backfill(rig.archive, JULY[0], JULY[-1], today=TODAY)
+
+    assert summary.stopped_by_breaker and "10 files in a row" in summary.message
+    assert no_session_days(rig, JULY) == []
+    assert summary.no_session == 0
+
+
+def test_a_holiday_followed_by_a_held_day_stays_settled_when_the_run_later_ends_early(rig: Rig):
+    serve_missing(rig, JULY[0])
+    rig.transport.serve_ok(JULY[1])
+    serve_missing(rig, JULY[2])
+    rig.transport.serve(url_for(FileKind.CASH, FileFormat.NEW, JULY[3]), Response(429, b""))
+
+    summary = backfill(rig.archive, JULY[0], JULY[-1], today=TODAY)
+
+    assert summary.stopped_by_refusal
+    assert no_session_days(rig, JULY) == [JULY[0]]  # vouched for by the held day after it
+    assert rig.archive.day_status(JULY[2], TODAY) is DayStatus.PENDING
+
+
+def test_a_run_that_ends_normally_settles_its_holidays(rig: Rig):
+    serve_missing(rig, JULY[3])
+    serve_missing(rig, JULY[4])
+
+    summary = backfill(rig.archive, JULY[3], JULY[4], today=TODAY)
+
+    assert summary.no_session == 2 and not summary.stopped_by_breaker
+    assert no_session_days(rig, JULY) == JULY[3:]
+
+
+# ---- invariant B: the streak is counted in the manifest, across runs ---------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("days", "now"),
+    [
+        (JULY, ist(2024, 7, 18, 7, 30)),
+        # 2024-01-20 is a listed Saturday session: it is part of the run of no_session session days
+        ([date(2024, 1, 16), date(2024, 1, 17), date(2024, 1, 18), date(2024, 1, 19), date(2024, 1, 20)],
+         ist(2024, 1, 26, 9, 0)),
+    ],
+    ids=["weekdays", "with-a-weekend-session"],
+)
+def test_days_settled_by_an_earlier_run_count_toward_the_streak(days, now, tmp_path: Path):
+    rig = Rig(tmp_path, now)
+    today = now.astimezone(IST).date()
+    for day in days:
+        serve_missing(rig, day)
+    first = backfill(rig.archive, days[0], days[3], today=today)  # four holidays: allowed, settled
+    assert not first.stopped_by_breaker and no_session_days(rig, days, today) == days[:4]
+
+    second = backfill(rig.archive, days[0], days[-1], today=today)  # one more makes five in the manifest
+
+    assert second.stopped_by_breaker and "no_session" in second.message
+    assert no_session_days(rig, days, today) == []  # none of the run stays settled, the earlier four included
+
+
+def test_a_resumed_backfill_over_settled_holidays_does_not_trip_on_them_alone(rig: Rig):
+    for day in JULY[:4]:
+        serve_missing(rig, day)
+    rig.transport.serve_ok(JULY[4])
+    backfill(rig.archive, JULY[0], JULY[3], today=TODAY)
+    rig.transport.calls.clear()
+
+    summary = backfill(rig.archive, JULY[0], JULY[4], today=TODAY)
+
+    assert not summary.stopped_by_breaker
+    assert rig.transport.calls == urls(JULY[4])
+    assert no_session_days(rig, JULY) == JULY[:4]
+
+
+def nightly(rig: Rig, first_night: date, last_night: date, **kwargs) -> list[tuple[date, RunSummary]]:
+    """Run ``daily`` every evening at 20:00 IST from first_night to last_night, weekends included."""
+    results = []
+    night = first_night
+    while night <= last_night:
+        rig.clock.set(ist(night.year, night.month, night.day, 20, 0))
+        results.append((night, daily(rig.archive, today=night, **kwargs)))
+        night += timedelta(days=1)
+    return results
+
+
+def test_nightly_daily_under_a_blanket_404_fails_loudly_and_settles_nothing_beyond_the_threshold(tmp_path: Path):
+    last_complete = date(2024, 7, 12)
+    rig = Rig(tmp_path, ist(2024, 7, 12, 20, 0))
+    for day in session_days(date(2024, 7, 5), last_complete):  # the first nights look back this far
+        rig.transport.serve_ok(day)
+    backfill(rig.archive, date(2024, 7, 5), last_complete, today=last_complete)
+    outage = list(session_days(date(2024, 7, 13), date(2024, 8, 9)))
+    for day in outage:
+        serve_missing(rig, day)
+
+    results = nightly(rig, date(2024, 7, 13), date(2024, 8, 2))
+
+    # 07-15 .. 07-19 come past the 3-day window on the nights of 07-18 .. 07-22; the fifth makes the run too long
+    for night, summary in results:
+        settled = no_session_days(rig, outage, night)
+        assert longest_settled_run(rig, last_complete, night, night) <= DEFAULT_MAX_NO_SESSION_STREAK
+        if night < date(2024, 7, 22):
+            assert not summary.stopped_by_breaker, night
+        else:
+            assert summary.stopped_by_breaker and "no_session" in summary.message, night
+            assert settled == [], night  # every later night fails loudly and settles nothing
+
+
+def test_nightly_daily_settles_a_genuine_holiday_and_a_long_weekend(tmp_path: Path):
+    holidays = {date(2024, 7, 17), date(2024, 7, 26), date(2024, 7, 29)}  # a Wednesday; a Friday and the Monday
+    rig = Rig(tmp_path, ist(2024, 7, 12, 20, 0))
+    for day in session_days(date(2024, 7, 5), date(2024, 8, 9)):  # the first night looks back to 07-05
+        if day in holidays:
+            serve_missing(rig, day)
+        else:
+            rig.transport.serve_ok(day)
+
+    results = nightly(rig, date(2024, 7, 12), date(2024, 8, 5))
+
+    assert not any(summary.stopped_by_breaker for _, summary in results)
+    final = date(2024, 8, 5)
+    assert set(no_session_days(rig, session_days(date(2024, 7, 12), final), final)) == holidays
+
+
+def test_daily_accepts_a_longer_no_session_streak(tmp_path: Path):
+    rig = Rig(tmp_path, ist(2024, 7, 18, 7, 30))
+    for day in session_days(date(2024, 7, 8), TODAY):
+        serve_missing(rig, day)
+
+    default = daily(rig.archive, today=TODAY, lookback_days=10)
+    allowed = daily(rig.archive, today=TODAY, lookback_days=10, max_no_session_streak=8)
+
+    assert default.stopped_by_breaker
+    assert not allowed.stopped_by_breaker and allowed.no_session == 6  # 07-08 .. 07-15 are past the window
+
+
+# ---- invariant C: a kill at any manifest write never leaves too many settled ------------------------------------
+
+
+def _kill_scenario(tmp_path: Path, kill_at: int | None) -> tuple[Rig, int]:
+    """Three holidays settled by an earlier run, then a run over a blanket 404 killed before its kill_at-th write."""
+    rig = Rig(tmp_path, ist(2024, 7, 26, 9, 0))
+    rig.transport.serve_ok(date(2024, 7, 12))
+    for day in session_days(date(2024, 7, 15), date(2024, 7, 23)):
+        serve_missing(rig, day)
+    backfill(rig.archive, date(2024, 7, 12), date(2024, 7, 17), today=date(2024, 7, 26))
+    writes = 0
+
+    def counted(name):
+        real = getattr(rig.store, name)
+
+        def write(*args, **kwargs):
+            nonlocal writes
+            if writes == kill_at:
+                raise Interrupt(f"killed before write {kill_at}")
+            writes += 1
+            return real(*args, **kwargs)
+
+        return write
+
+    for name in ("mark", "reopen", "settle"):
+        if hasattr(rig.store, name):
+            setattr(rig.store, name, counted(name))
+    try:
+        backfill(rig.archive, date(2024, 7, 12), date(2024, 7, 23), today=date(2024, 7, 26))
+    except Interrupt:
+        pass
+    for name in ("mark", "reopen", "settle"):
+        rig.store.__dict__.pop(name, None)
+    return rig, writes
+
+
+def test_a_kill_at_any_manifest_write_never_leaves_more_than_the_threshold_settled(tmp_path: Path):
+    today, start, end = date(2024, 7, 26), date(2024, 7, 12), date(2024, 7, 23)
+    new_days = list(session_days(date(2024, 7, 18), end))
+    _, total = _kill_scenario(tmp_path / "count", None)
+    assert total > 10
+
+    for kill_at in range(total + 1):
+        rig, _ = _kill_scenario(tmp_path / f"kill{kill_at}", kill_at)
+
+        assert longest_settled_run(rig, start, end, today) <= DEFAULT_MAX_NO_SESSION_STREAK, kill_at
+        assert no_session_days(rig, new_days, today) == [], kill_at  # judged in the killed run, never vouched for
+        for _ in range(2):  # the outage goes on: later runs stop and reopen, never accumulate
+            later = backfill(rig.archive, start, end, today=today)
+            assert later.stopped_by_breaker, kill_at
+            assert longest_settled_run(rig, start, end, today) <= DEFAULT_MAX_NO_SESSION_STREAK, kill_at
+            assert no_session_days(rig, session_days(date(2024, 7, 15), end), today) == [], kill_at
+
+
+# ---- daily catches up since the last complete day ----------------------------------------------------------------
+
+
+def test_daily_starts_the_day_after_the_last_complete_day_when_that_is_earlier(tmp_path: Path):
+    rig = Rig(tmp_path, ist(2024, 7, 8, 20, 0))
+    rig.transport.serve_ok(date(2024, 7, 8))
+    daily(rig.archive, today=date(2024, 7, 8), lookback_days=0)  # the last complete day
+    for day in session_days(date(2024, 7, 9), date(2024, 7, 25)):
+        rig.transport.serve_ok(day)
+    rig.clock.set(ist(2024, 7, 25, 20, 0))  # two weeks of missed evenings
+    rig.transport.calls.clear()
+
+    summary = daily(rig.archive, today=date(2024, 7, 25))  # the lookback alone would start at 07-18
+
+    assert sorted(rig.transport.calls) == sorted(u for d in session_days(date(2024, 7, 9), date(2024, 7, 25))
+                                                 for u in urls(d))
+    assert summary.complete == 13
+
+
+def test_daily_uses_the_lookback_when_no_day_is_complete_and_never_asks_an_unclosed_day(tmp_path: Path):
+    rig = Rig(tmp_path, ist(2024, 7, 8, 20, 0))
+    rig.transport.serve_ok(date(2024, 7, 8), FileKind.CASH, FileKind.FNO, FileKind.INDEX_CLOSE)
+    rig.transport.serve(url_for(FileKind.PARTICIPANT_OI, FileFormat.PLAIN, date(2024, 7, 8)), Response(503, b""))
+    daily(rig.archive, today=date(2024, 7, 8), lookback_days=0)  # partial at best: no complete day recorded
+    for day in session_days(date(2024, 7, 18), date(2024, 7, 25)):
+        rig.transport.serve_ok(day)
+    rig.clock.set(ist(2024, 7, 25, 7, 30))  # the morning: today's close is still ahead
+    rig.transport.calls.clear()
+
+    daily(rig.archive, today=date(2024, 7, 25))
+
+    assert sorted(rig.transport.calls) == sorted(u for d in session_days(date(2024, 7, 18), date(2024, 7, 24))
+                                                 for u in urls(d))
+
+
+def test_daily_after_a_long_gap_still_catches_up_the_lookback_window(tmp_path: Path):
+    rig = Rig(tmp_path, ist(2024, 7, 24, 20, 0))
+    for day in session_days(date(2024, 7, 17), date(2024, 7, 25)):
+        rig.transport.serve_ok(day)
+    backfill(rig.archive, date(2024, 7, 24), date(2024, 7, 24), today=date(2024, 7, 24))  # last complete: yesterday
+    rig.clock.set(ist(2024, 7, 25, 20, 0))
+    rig.transport.calls.clear()
+
+    daily(rig.archive, today=date(2024, 7, 25))  # the lookback (07-18) is the earlier start
+
+    assert sorted(rig.transport.calls) == sorted(u for d in session_days(date(2024, 7, 18), date(2024, 7, 25))
+                                                 if d != date(2024, 7, 24) for u in urls(d))
 
 
 # ---- the attempts cap in a run, and in status --------------------------------------------------------------------

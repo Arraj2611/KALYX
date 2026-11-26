@@ -552,6 +552,16 @@ def test_max_no_session_streak_allows_a_long_closure(tmp_path: Path, capsys):
     assert "no_session=5" in capsys.readouterr().out
 
 
+def test_daily_stops_on_a_blanket_404_with_exit_3_and_accepts_a_longer_streak(tmp_path: Path, capsys):
+    days = [date(2024, 7, d) for d in (1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 15, 16)]  # 07-15 and 07-16: inside the window
+    argv = ["daily", "--lookback-days", "15", FLAG]
+
+    assert run(argv, tmp_path / "default", all_404(*days), now=LATE_CLOCK) == 3
+    assert "--max-no-session-streak" in capsys.readouterr().out
+    assert run(argv + ["--max-no-session-streak", "10"], tmp_path / "raised", all_404(*days), now=LATE_CLOCK) == 0
+    assert "no_session=10" in capsys.readouterr().out
+
+
 def test_recheck_no_session_and_retry_failed_are_accepted(tmp_path: Path, capsys):
     argv = ["backfill", "--from", "2024-07-01", "--to", "2024-07-01", "--max-no-session-streak", "5", FLAG]
     assert run(argv, tmp_path, all_404(JULY[0]), now=LATE_CLOCK) == 0
@@ -580,9 +590,10 @@ def test_ten_failed_files_in_a_row_exit_3_with_one_stop_line(tmp_path: Path, cap
     assert "10 files in a row" in lines[-2]
 
 
+@pytest.mark.parametrize("command", [["backfill", "--from", "2024-07-15"], ["daily"]], ids=lambda c: c[0])
 @pytest.mark.parametrize("value", ["0", "-1", "many"])
-def test_a_bad_max_no_session_streak_exits_2(value, tmp_path: Path):
-    argv = ["backfill", "--from", "2024-07-15", "--max-no-session-streak", value, FLAG]
+def test_a_bad_max_no_session_streak_exits_2(value, command, tmp_path: Path):
+    argv = command + ["--max-no-session-streak", value, FLAG]
     assert run(argv, tmp_path, SpyTransport()) == 2
     assert list(tmp_path.iterdir()) == []
 

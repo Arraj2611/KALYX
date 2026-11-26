@@ -3,7 +3,9 @@
 For each kind and format the catalog lists, ``fetch_day`` skips files already held, fetches the rest, validates and
 saves the raw bytes, registers them in the event store, parses the two small kinds, and records the outcome in the
 manifest. A 404 is only provisional: it stays PENDING while the date is inside the grace window (the archive can
-publish late) and becomes ABSENT afterwards. A transient failure is always PENDING, never evidence of a holiday.
+publish late) and becomes ABSENT afterwards (with ``defer_absent`` it stays PENDING until ``settle_deferred``, so
+the commands can decide whether a run of no-session days is believable before any of it is settled). A transient
+failure is always PENDING, never evidence of a holiday.
 
 A small file that was saved and registered but failed to parse keeps its sha256 and path on the FAILED row. While
 those bytes are still on disk unchanged, later runs parse them again from disk and make no request; the parsed item
@@ -132,12 +134,22 @@ class NseArchive:
     # ---- fetching ----
 
     def fetch_day(
-        self, day: date, *, retry_failed: bool = False, on_file: Optional[FileObserver] = None
+        self,
+        day: date,
+        *,
+        retry_failed: bool = False,
+        on_file: Optional[FileObserver] = None,
+        defer_absent: bool = False,
     ) -> DayReport:
         """Fetch every file of ``day`` not already held. A RefusedError escapes; earlier files stay FETCHED.
 
         ``retry_failed`` asks capped rows again. ``on_file(kind, fmt, outcome, detail)`` is called after each file's
         outcome is recorded; whatever it raises propagates and ends the day there.
+
+        With ``defer_absent`` a 404 past the grace window is recorded PENDING (status 404) instead of ABSENT, so the
+        day cannot be settled (as NO_SESSION or anything else) until the caller calls ``settle_deferred``; whatever
+        stops the caller first (an error, Ctrl-C, a kill) leaves the day asked again by the next run. The report
+        then shows the status the day would have once settled.
         """
         fetched_now: set[FileKind] = set()
         outcomes: list[tuple[FileKind, FileFormat, FileOutcome]] = []
@@ -151,22 +163,24 @@ class NseArchive:
                     # nothing can be published before the close: do not ask, record nothing (the day stays pending)
                     outcome, detail = FileOutcome.BEFORE_CLOSE, f"the {day:%Y-%m-%d} close is still ahead"
                 elif row is not None and self._reparsable(kind, row):
-                    outcome, detail = self._reparse(kind, fmt, day, row)
+                    outcome, detail = self._reparse(kind, fmt, day, row, defer_absent)
                 elif row is not None and not retry_failed and self.is_capped(row, self._today()):
                     outcome, detail = FileOutcome.CAPPED, f"gave up after {row.attempts} attempts"
                 else:
-                    outcome, detail = self._fetch_one(kind, fmt, day)
+                    outcome, detail = self._fetch_one(kind, fmt, day, defer_absent)
                 if outcome in (FileOutcome.FETCHED, FileOutcome.REPARSED):
                     fetched_now.add(kind)
                 outcomes.append((kind, fmt, outcome))
                 if on_file is not None:
                     on_file(kind, fmt, outcome, detail)
-        states = self._kind_states(day)
+        today = self._today()
+        states = self._kind_states(day, settled_as_of=today if defer_absent else None)
         kinds = {
             kind.value: ("fetched" if kind in fetched_now else "held") if state is DayState.FETCHED else state.value
             for kind, state in states.items()
         }
-        return DayReport(day, self.day_status(day, self._today()), kinds, tuple(outcomes))
+        status = self.day_status(day, today, as_settled=defer_absent)
+        return DayReport(day, status, kinds, tuple(outcomes))
 
     # ---- held files that failed to parse, and the attempts cap ----
 
@@ -193,13 +207,15 @@ class NseArchive:
     def _reparsable(self, kind: FileKind, row: ManifestRow) -> bool:
         return kind in SMALL_KINDS and row.state is DayState.FAILED and self.held_file(row) is not None
 
-    def _reparse(self, kind: FileKind, fmt: FileFormat, day: date, row: ManifestRow) -> tuple[FileOutcome, str]:
+    def _reparse(
+        self, kind: FileKind, fmt: FileFormat, day: date, row: ManifestRow, defer_absent: bool = False
+    ) -> tuple[FileOutcome, str]:
         """Parse the held bytes again, with no request. Falls back to fetching if the file item is not stored."""
         path = self.held_file(row)
         key = f"{kind.value}|{fmt.value}|{day:%Y-%m-%d}|{row.sha256[:16]}"
         stored = self._events.latest(ITEM_KIND, _FAR_FUTURE, key_prefix=key) if path is not None else None
         if path is None or stored is None:
-            return self._fetch_one(kind, fmt, day)
+            return self._fetch_one(kind, fmt, day, defer_absent)
         # point in time: the parsed item takes the stored file item's times, never anything computed now
         registered = RegisteredFile(
             key=stored.key,
@@ -225,14 +241,32 @@ class NseArchive:
             if row.state is DayState.ABSENT:
                 self._store.reopen(row.kind, row.fmt, day, detail=detail)
 
-    def _fetch_one(self, kind: FileKind, fmt: FileFormat, day: date) -> tuple[FileOutcome, str]:
+    def settle_deferred(self, day: date) -> None:
+        """Record as ABSENT (no attempt counted) the 404s past the grace window that ``defer_absent`` held back."""
+        for row in self._store.rows(day, day):
+            if self._is_deferred(row, self._today()):
+                self._store.settle(row.kind, row.fmt, day, detail="not found")
+
+    def _is_deferred(self, row: ManifestRow, today: date) -> bool:
+        """A 404 past the grace window still recorded PENDING: held back, or taken back by ``reopen``."""
+        past_window = (today - row.day).days >= self._grace_days
+        return row.state is DayState.PENDING and row.last_status == 404 and past_window
+
+    def _fetch_one(
+        self, kind: FileKind, fmt: FileFormat, day: date, defer_absent: bool = False
+    ) -> tuple[FileOutcome, str]:
         """Fetch, store, register and (small kinds) parse one file; return its outcome and a detail."""
         url = url_for(kind, fmt, day)
         result = self._fetcher.fetch(url)  # RefusedError propagates unchanged
         if result.outcome is Outcome.NOT_FOUND:
             inside_window = (self._today() - day).days < self._grace_days
-            state = DayState.PENDING if inside_window else DayState.ABSENT
-            self._store.mark(kind, fmt, day, state, status=result.status, detail="not found")
+            if inside_window:
+                state, detail = DayState.PENDING, "not found"
+            elif defer_absent:
+                state, detail = DayState.PENDING, "not found; held back until the run settles the day"
+            else:
+                state, detail = DayState.ABSENT, "not found"
+            self._store.mark(kind, fmt, day, state, status=result.status, detail=detail)
             return FileOutcome.NOT_FOUND, f"{url}: not found"
         if result.outcome is not Outcome.OK:
             self._store.mark(kind, fmt, day, DayState.PENDING, status=result.status, detail=result.detail)
@@ -286,8 +320,10 @@ class NseArchive:
 
     # ---- status, from the manifest only ----
 
-    def day_status(self, day: date, today: date) -> DayStatus:
-        states = self._kind_states(day)
+    def day_status(self, day: date, today: date, *, as_settled: bool = False) -> DayStatus:
+        """The day's status from the manifest. ``as_settled`` reads held-back 404s as ABSENT: the status the day
+        would have if ``settle_deferred`` were called now."""
+        states = self._kind_states(day, settled_as_of=today if as_settled else None)
         past_window = (today - day).days >= self._grace_days
         fetched = {k for k, s in states.items() if s is DayState.FETCHED}
         # a failure or an absence only counts once the grace window has passed; before that it may still resolve
@@ -308,15 +344,22 @@ class NseArchive:
         """One folded state per kind from the manifest (no network); the public face of ``_kind_states``."""
         return self._kind_states(day)
 
-    def _kind_states(self, day: date) -> dict[FileKind, DayState]:
+    def _kind_states(self, day: date, settled_as_of: Optional[date] = None) -> dict[FileKind, DayState]:
         """One state per kind, folded across its formats (overlap days publish two).
 
         FETCHED if any format is; ABSENT only if every format is; FAILED if any is (and none FETCHED); else PENDING.
+        With ``settled_as_of`` (a "today"), a held-back 404 past the grace window counts as ABSENT.
         """
         rows: dict[tuple[FileKind, FileFormat], ManifestRow] = {(r.kind, r.fmt): r for r in self._store.rows(day, day)}
+
+        def state_of(row: ManifestRow) -> DayState:
+            if settled_as_of is not None and self._is_deferred(row, settled_as_of):
+                return DayState.ABSENT
+            return row.state
+
         states: dict[FileKind, DayState] = {}
         for kind in FileKind:
-            formats = [rows[(kind, fmt)].state if (kind, fmt) in rows else None for fmt in formats_for(kind, day)]
+            formats = [state_of(rows[(kind, fmt)]) if (kind, fmt) in rows else None for fmt in formats_for(kind, day)]
             if DayState.FETCHED in formats:
                 states[kind] = DayState.FETCHED
             elif all(s is DayState.ABSENT for s in formats):
