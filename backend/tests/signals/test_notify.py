@@ -18,15 +18,16 @@ from app.signals.store import Signal
 
 BACKEND = Path(__file__).resolve().parents[2]
 BANNER = "DRY RUN, do not trade"
-NOT_HELD = "If you do not hold it, do NOT sell. Cancel any stop order still waiting for it."
-SELL_IF_HELD = [
-    "If you still hold it (check that your stop order has not filled): cancel your stop order, then sell.",
-    NOT_HELD,
-]
-ONLY_IF_HELD = ("and only if you still hold it (check that your stop order has not filled): "
-                "cancel your stop order, then sell.")
-OWN_FILL = ("This is based on the system's own fill, not on a price you reported. "
-            "If you did not buy, do nothing.")
+NOT_HELD = "If you do not hold it, do NOT sell, and cancel any stop order still waiting for it."
+STEPS = "cancel your stop order, check it shows cancelled (if it shows filled, do NOT sell), then sell at once."
+SELL_IF_HELD = [f"If you still hold it (check that your stop order has not filled): {STEPS}", NOT_HELD]
+ONLY_IF_HELD = f"and only if you still hold it (check that your stop order has not filled): {STEPS}"
+OWN_FILL = ("This is based on the system's own fill, not on a price you reported. If you did not buy, do not buy or "
+            "sell now: cancel any buy order or stop order still waiting for it.")
+TIME_WARNING_IF_HELD = ("If you still hold it (check that your stop order has not filled): close it by 15:10 IST. "
+                        "Keep your stop order until the moment you sell; then cancel it first.")
+EXPIRY_NOT_FILLED = "If your order did not fill, do NOT sell, and cancel any stop order still waiting for it."
+KILL_NOT_HELD = "If you no longer hold a position, do NOT sell it, and cancel any stop order still waiting for it."
 TOKEN = "123456789:AAH-made_up-token-for-tests"
 _REAL_CLIENT = httpx.AsyncClient
 
@@ -125,9 +126,10 @@ def test_expired_says_not_to_buy_and_what_to_do_if_the_order_filled_unseen():
         "EXPIRED 20261127-0936-01: NIFTY26D0125800CE",
         "Do not buy. The limit of 140.55 was valid until 09:39:30 IST.",
         "If your buy order is still waiting at the broker, cancel it.",
-        "If your order already filled, this system is NOT watching it: keep your stop order at 91.35.",
+        "If your order filled and you still hold it (check that your stop order has not filled), this system is NOT "
+        "watching it: make sure a stop order at 91.35 is waiting. Place one if there is none; do not add a second.",
         f"When you close it (by 15:10 IST at the latest), {ONLY_IF_HELD}",
-        "If your order did not fill, do not sell anything. Cancel any stop order still waiting for it.",
+        EXPIRY_NOT_FILLED,
     ]
 
 
@@ -167,13 +169,15 @@ def test_invalidated_alert_in_full(change, side):
 
 @pytest.mark.parametrize("system_fill", [False, True])
 def test_time_warning_in_full(system_fill):
-    assert notify.msg_time_warning(signal(), system_fill=system_fill).splitlines() == [
+    text = notify.msg_time_warning(signal(), system_fill=system_fill)
+
+    assert text.splitlines() == [
         "TIME WARNING 20261127-0936-01: NIFTY26D0125800CE is still open.",
-        "If you still hold it (check that your stop order has not filled): close it by 15:10 IST, "
-        "cancelling your stop order then selling.",
+        TIME_WARNING_IF_HELD,
         NOT_HELD,
         *([OWN_FILL] if system_fill else []),
     ]
+    assert "sell at once" not in text  # a warning: the stop order stays until the sale
 
 
 def test_time_exit_alert_in_full_with_the_price_if_there_is_one():
@@ -210,7 +214,7 @@ def test_an_exit_alert_tells_only_a_holder_to_sell(make, system_fill):
 
     assert text.splitlines()[-2 - system_fill:] == SELL_IF_HELD + ([OWN_FILL] if system_fill else [])
     rest = text
-    for line in SELL_IF_HELD:
+    for line in (*SELL_IF_HELD, OWN_FILL):
         rest = rest.replace(line, "")
     # No other line tells the owner to sell, and none puts selling before cancelling the stop order.
     assert "sell" not in rest.lower() and "Once you have sold" not in text and "Best buy" not in text
@@ -257,7 +261,7 @@ def test_kill_switch_message():
     assert notify.msg_kill_on().splitlines() == [
         "Kill switch is on: no new signal will be published. Anything you already hold is still yours to close.",
         f"When you close it, {ONLY_IF_HELD}",
-        NOT_HELD,
+        KILL_NOT_HELD,
     ]
 
 
@@ -306,10 +310,9 @@ def test_every_line_that_asks_for_a_sale_depends_on_still_holding():
                           for line in asking)
     for text in texts:
         rest = text
-        for allowed in (*asking, NOT_HELD, "If your order did not fill, do not sell anything."):
+        # The time warning's line carries the condition itself; the others forbid a sale.
+        for allowed in (*asking, TIME_WARNING_IF_HELD, NOT_HELD, OWN_FILL, EXPIRY_NOT_FILLED, KILL_NOT_HELD):
             rest = rest.replace(allowed, "")
-        # What is left asks for no sale: its only "sell" is inside the time warning's own condition.
-        rest = rest.replace("cancelling your stop order then selling.", "")
         assert "sell" not in rest.lower()
 
 

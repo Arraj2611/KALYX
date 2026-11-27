@@ -21,16 +21,22 @@ logger = logging.getLogger(__name__)
 DRY_RUN = "DRY RUN, do not trade"
 
 _IST = ZoneInfo("Asia/Kolkata")
-_OWN_FILL = ("This is based on the system's own fill, not on a price you reported. "
-             "If you did not buy, do nothing.")
+_OWN_FILL = (
+    "This is based on the system's own fill, not on a price you reported. If you did not buy, do not buy or sell now: "
+    "cancel any buy order or stop order still waiting for it."
+)
 
-# Every wording that asks for a sale is made from these. The owner may hold nothing (never bought, or the stop order
-# already sold), and selling an option that is not held opens a short position with an open-ended loss. A stop order
-# left waiting after the option is gone does the same.
+# What a text about selling is made from. The owner may hold nothing (never bought, or the stop order already sold),
+# and selling an option that is not held opens a short position with an open-ended loss. A stop order left waiting
+# after the option is gone does the same, and one that fills while it is being cancelled has already sold.
 _STILL_HOLD = "still hold it (check that your stop order has not filled)"
-_SELL_IF_HELD = f"If you {_STILL_HOLD}: cancel your stop order, then sell."
-_ONLY_IF_HELD = f"and only if you {_STILL_HOLD}: cancel your stop order, then sell."  # after "When you close it, "
-_NOT_HELD = "If you do not hold it, do NOT sell. Cancel any stop order still waiting for it."
+_CANCEL_THEN_SELL = (
+    "cancel your stop order, check it shows cancelled (if it shows filled, do NOT sell), then sell at once."
+)
+_SELL_IF_HELD = f"If you {_STILL_HOLD}: {_CANCEL_THEN_SELL}"
+_ONLY_IF_HELD = f"and only if you {_STILL_HOLD}: {_CANCEL_THEN_SELL}"  # follows "When you close it, "
+_AND_CANCEL = "and cancel any stop order still waiting for it."  # follows "do NOT sell, "
+_NOT_HELD = f"If you do not hold it, do NOT sell, {_AND_CANCEL}"
 _TEST_MESSAGE = "KALYX signal wing: test message. Alerts reach this chat."
 
 
@@ -126,9 +132,10 @@ def msg_expired(sig: Signal) -> str:
         f"Do not buy. The limit of {sig.limit:.2f} was valid until {india_time(sig.valid_until)} IST.",
         "If your buy order is still waiting at the broker, cancel it.",
         # The system samples prices, so an order can fill without it seeing, and nothing watches that position.
-        f"If your order already filled, this system is NOT watching it: keep your stop order at {sig.stop:.2f}.",
+        f"If your order filled and you {_STILL_HOLD}, this system is NOT watching it: make sure a stop order at "
+        f"{sig.stop:.2f} is waiting. Place one if there is none; do not add a second.",
         f"When you close it (by {_exit_time(sig)} IST at the latest), {_ONLY_IF_HELD}",
-        "If your order did not fill, do not sell anything. Cancel any stop order still waiting for it.",
+        f"If your order did not fill, do NOT sell, {_AND_CANCEL}",
     )
 
 
@@ -170,7 +177,9 @@ def msg_time_warning(sig: Signal, *, system_fill: bool = False) -> str:
     return _about(
         sig,
         f"TIME WARNING {sig.signal_id}: {sig.symbol} is still open.",
-        f"If you {_STILL_HOLD}: close it by {_exit_time(sig)} IST, cancelling your stop order then selling.",
+        # No sale is asked for yet, so the stop order stays: cancelling it now would leave the option unprotected.
+        f"If you {_STILL_HOLD}: close it by {_exit_time(sig)} IST. "
+        "Keep your stop order until the moment you sell; then cancel it first.",
         _NOT_HELD,
         *_basis(system_fill),
     )
@@ -227,7 +236,7 @@ def msg_kill_on() -> str:
     return "\n".join([
         "Kill switch is on: no new signal will be published. Anything you already hold is still yours to close.",
         f"When you close it, {_ONLY_IF_HELD}",
-        _NOT_HELD,
+        f"If you no longer hold a position, do NOT sell it, {_AND_CANCEL}",
     ])
 
 
