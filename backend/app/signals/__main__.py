@@ -10,7 +10,7 @@ import argparse
 import sys
 import time
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Callable, Mapping, Optional, Sequence
 from zoneinfo import ZoneInfo
@@ -19,10 +19,11 @@ from app.markets.calendar import SESSIONS, MarketCalendar, load_holidays
 from app.signals.cycle import CycleDeps, Decision, run_cycle
 from app.signals.groww_data import GrowwData
 from app.signals.models import Clock, DataError, MarketData
-from app.signals.notify import india_time, signal_text
+from app.signals.notify import Notifier, india_time, signal_text
 from app.signals.settings import SignalSettings, load_settings
 from app.signals.snapshot import Snapshot, save_snapshot, take_snapshot, usable_contracts
 from app.signals.store import SignalStore
+from app.signals.watcher import Watcher
 from harness.clock import system_clock
 from harness.store import EventStore, make_session_factory
 
@@ -36,6 +37,7 @@ KILL_FLAG_PATH = DATA_DIR / "kill.flag"  # while it is there, every new signal i
 _IST = ZoneInfo("Asia/Kolkata")
 _LONGEST_WAIT_SECONDS = 60.0  # before the open the clock is looked at this often, so a computer that slept recovers
 _SHOWN_ERROR_LENGTH = 200  # of the first error, on a snapshot's line
+_FLUSH_SECONDS = 10.0  # on the way out, the longest wait for alerts still being sent
 
 
 class SetupError(RuntimeError):
@@ -55,6 +57,7 @@ class Deps:
     sleep: Callable[[float], None]
     store: SignalStore
     kill_flag: Path
+    alerts_in_background: bool = True  # tests send them on the calling thread, so the output keeps its order
 
 
 def build_deps() -> Deps:
@@ -83,10 +86,12 @@ def build_deps() -> Deps:
 
 
 def _each_cycle_while_open(
-    deps: Deps, one_cycle: Callable[[], None], *, run_again: str, nothing: str, ended: str
+    deps: Deps, one_cycle: Callable[[], None], *, run_again: str, nothing: str, ended: str,
+    between: Optional[Callable[[datetime], None]] = None,
 ) -> int:
     """Call ``one_cycle`` once a cycle while the market is open; wait for the open, stop after the close. The three
-    texts finish the lines said when it cannot start, has nothing to do today, and has reached the close."""
+    texts finish the lines said when it cannot start, has nothing to do today, and has reached the close.
+    ``between`` is given the time the next cycle is due and returns at or after it; without it, it is slept to."""
     today = deps.clock().astimezone(_IST).date()
     if not any(day.year == today.year for day in deps.holidays.get("NSE", ())):
         _say(f"No NSE holiday is listed for {today.year} in {deps.holidays_path}: "
@@ -112,8 +117,11 @@ def _each_cycle_while_open(
             deps.sleep(min((opens - started).total_seconds(), _LONGEST_WAIT_SECONDS))
             continue
         one_cycle()
-        elapsed = (deps.clock() - started).total_seconds()
-        deps.sleep(max(0.0, deps.settings.cycle_seconds - elapsed))
+        due = started + timedelta(seconds=deps.settings.cycle_seconds)
+        if between is None:
+            deps.sleep(max(0.0, (due - deps.clock()).total_seconds()))
+        else:
+            between(due)
 
 
 # --- record -------------------------------------------------------------------------------------------------------
@@ -153,13 +161,29 @@ def _line(snap: Snapshot, settings: SignalSettings) -> str:
 
 
 def run(deps: Deps) -> int:
-    """The dry run: decide once a cycle while the market is open, record it and print it. No alert is sent, and
-    every signal says it is not to be traded."""
+    """The dry run: decide once a cycle while the market is open, record it and print it, and between cycles watch
+    what is open every few seconds. Its alerts are printed and never sent, and every one says not to trade.
+
+    The watcher starts by closing what an earlier day left open and saying what it watches; after the close it
+    closes what is left. Whatever goes wrong in it is said in one line and watching goes on. On the way out, alerts
+    still being sent are given a short wait, and those not delivered are named.
+    """
     cycle = CycleDeps(
         data=deps.data, events=deps.events, store=deps.store, calendar=MarketCalendar(dict(deps.holidays)),
         clock=deps.clock, settings=deps.settings, kill_flag=deps.kill_flag, alerts_ok=lambda: True, dry_run=True,
     )
     printer = _DecisionPrinter()
+    watcher = Watcher(
+        deps.data, deps.store, Notifier(None, out=_say, dry_run=True), deps.clock, deps.settings,
+        background=deps.alerts_in_background, out=_say,
+    )
+
+    def watch(step: Callable[[], None]) -> None:
+        try:
+            step()
+        except Exception as error:  # a DataError's text has the secrets removed; any other, only its type
+            reason = _one_line(str(error)) if isinstance(error, DataError) else type(error).__name__
+            _say(f"{india_time(deps.clock())}  watch failed: {reason}")
 
     def decide() -> None:
         try:
@@ -167,20 +191,41 @@ def run(deps: Deps) -> int:
         except Exception as error:  # run_cycle records its own failures; this is for whatever is left
             _say(f"{india_time(deps.clock())}  cycle failed: {type(error).__name__}")
 
-    return _each_cycle_while_open(
-        deps, decide, run_again="start run again", nothing="nothing to decide", ended="the dry run has ended",
-    )
+    def watch_until(due: datetime) -> None:
+        """At once, then every few seconds while anything is open; otherwise straight to the next cycle."""
+        while True:
+            watch(watcher.tick)
+            left = (due - deps.clock()).total_seconds()
+            if left <= 0:
+                return
+            deps.sleep(min(left, deps.settings.watch_seconds) if watcher.watching else left)
+            if deps.clock() >= due:  # the cycle comes first; the watcher looks again right after it
+                return
+
+    try:
+        watch(watcher.announce_restart)
+        code = _each_cycle_while_open(
+            deps, decide, run_again="start run again", nothing="nothing to decide", ended="the dry run has ended",
+            between=watch_until,
+        )
+        watch(watcher.tick)  # after the close what is still open is closed as unscored
+        return code
+    finally:
+        for line in watcher.close(_FLUSH_SECONDS):
+            _say(line)
 
 
 class _DecisionPrinter:
-    """Prints each signal, and each "no trade" that differs from the line before it."""
+    """Prints each signal that is not published, and each "no trade" that differs from the line before it. A
+    published signal is the watcher's first alert, and its notifier prints it."""
 
     def __init__(self) -> None:
         self._last_no_trade: Optional[str] = None  # the reason, while nothing else has been printed since
 
     def show(self, decision: Decision) -> None:
         if decision.signal is not None:
-            _say(signal_text(decision.signal, decision.reason))
+            if decision.signal.kind != "published":
+                _say(signal_text(decision.signal, decision.reason))
             self._last_no_trade = None
         elif not decision.recorded or decision.reason != self._last_no_trade:
             _say(f"{india_time(decision.at)}  no trade: {decision.reason}")
@@ -199,7 +244,8 @@ def _say(text: str) -> None:
 
 _COMMANDS: dict[str, tuple[Callable[[Deps], int], str]] = {
     "record": (record, "save a snapshot of the NIFTY option market every cycle while it is open"),
-    "run": (run, "dry run: decide every cycle while the market is open, record and print it; do not trade it"),
+    "run": (run, "dry run: decide every cycle while the market is open, record and print it, and watch what is "
+                 "open; do not trade it"),
 }
 
 

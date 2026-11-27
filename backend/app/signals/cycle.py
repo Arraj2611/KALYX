@@ -166,6 +166,7 @@ def _record(deps: CycleDeps, at: datetime, snapshot_key: Optional[str], outcome:
             **{field.name: getattr(draft, field.name) for field in fields(Draft)},
             signal_id=signal_id, kind=kind, state="pending", dry_run=deps.dry_run,
             settings_version=deps.settings.version, created_at=at,
+            paired_with=ids[0] if kind == "baseline" else None,  # the rule's signal is always first
         )
         for signal_id, (kind, draft) in zip(ids, outcome.drafts)
     ]

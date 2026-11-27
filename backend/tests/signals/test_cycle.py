@@ -284,6 +284,7 @@ def test_a_published_cycle_stores_the_signal_its_baseline_and_the_snapshot(tmp_p
     expected = 25620.0 if pair.direction == "UP" else 25760.0
     assert pair.invalidation == pytest.approx(expected) and pair.symbol == (CALL if pair.direction == "UP" else PUT)
     assert pair.reasons[0].startswith("baseline: random side")
+    assert (published_signal.paired_with, pair.paired_with) == (None, published_signal.signal_id)
     (record,) = wing.decisions()
     assert record.signal_id == published_signal.signal_id and "baseline not built" not in record.reason
     snap = load_snapshot(wing.events, record.snapshot_key)
@@ -298,7 +299,7 @@ def test_a_blocked_signal_is_stored_and_tracked_as_blocked(tmp_path):
     stored, pair = wing.signals()
     assert (decision.status, decision.reason) == ("blocked", "kill_switch")
     assert decision.signal == stored and (stored.kind, stored.state) == ("blocked", "pending")
-    assert pair.kind == "baseline"
+    assert pair.kind == "baseline" and pair.paired_with == stored.signal_id
     assert [s.signal_id for s in wing.store.open_signals()] == [stored.signal_id, pair.signal_id]
     assert wing.store.published_today(TODAY) == 0 and wing.store.proposed_sides(TODAY) == {"UP"}
 
@@ -580,7 +581,8 @@ def test_an_exception_anywhere_records_no_trade_with_its_type_and_no_secret(tmp_
     assert (decision.status, decision.reason, decision.signal) == ("no_trade", "cycle_failed: RuntimeError", None)
     assert (record.status, record.reason, record.signal_id) == ("no_trade", "cycle_failed: RuntimeError", None)
     assert wing.signals() == [] and record.at == BREAKOUT
-    assert SECRET not in capsys.readouterr().out + (tmp_path / "signals.db").read_bytes().decode("latin-1")
+    stored = "".join(path.read_bytes().decode("latin-1") for path in tmp_path.glob("signals.db*"))
+    assert SECRET not in capsys.readouterr().out + stored
 
 
 @pytest.mark.parametrize("where", ["snapshot store", "builder"])
@@ -694,8 +696,9 @@ def test_replaying_stored_snapshots_gives_the_same_decisions(tmp_path):
 class Dry:
     """``run`` on a fake market, with a clock that moves only while the command sleeps."""
 
-    def __init__(self, tmp_path: Path, start: datetime, data_at=None, holidays=None) -> None:
+    def __init__(self, tmp_path: Path, start: datetime, data_at=None, holidays=None, background=False) -> None:
         self.wing = Wing(tmp_path, at=start)
+        self.background = background
         self.clock = self.wing.clock
         self.data_at = data_at or (lambda now: market(now))
         self.holidays = HOLIDAYS if holidays is None else holidays
@@ -713,7 +716,7 @@ class Dry:
         return command.Deps(
             settings=self.wing.settings, data=self.wing.data, events=self.wing.events, holidays=self.holidays,
             holidays_path=self.wing.path / "market_holidays.yaml", clock=self.clock, sleep=self.sleep,
-            store=self.wing.store, kill_flag=self.wing.kill_flag)
+            store=self.wing.store, kill_flag=self.wing.kill_flag, alerts_in_background=self.background)
 
     def run(self) -> int:
         return command.main(["run"], deps_factory=self.deps)
@@ -721,6 +724,9 @@ class Dry:
 
 def quiet(now):
     return market(now, closes=(QUIET,))
+
+
+RESTARTED = ["DRY RUN, do not trade", "Watcher restarted. Nothing is open."]
 
 
 def interrupt(seconds):
@@ -733,7 +739,7 @@ def test_run_prints_a_published_signal_in_full(tmp_path, capsys):
 
     assert dry.run() == 130
 
-    assert capsys.readouterr().out.splitlines() == [
+    assert capsys.readouterr().out.splitlines() == RESTARTED + [
         "DRY RUN, do not trade",
         "SIGNAL 20261127-0936-01  published 09:36:30 IST  valid until 09:39:30 IST   evidence: UNPROVEN",
         "NIFTY 01-Dec 25800 CE   BUY 1 lot (65)   limit 140.55   stop 91.35   target 238.95",
@@ -752,7 +758,7 @@ def test_run_prints_a_blocked_signal_and_says_not_to_buy(tmp_path, capsys):
 
     assert dry.run() == 130
 
-    lines = capsys.readouterr().out.splitlines()
+    lines = capsys.readouterr().out.splitlines()[len(RESTARTED):]
     assert lines[:2] == [
         "DRY RUN, do not trade",
         "SIGNAL 20261127-0941-01  blocked 09:41:30 IST  valid until 09:44:30 IST   evidence: UNPROVEN",
@@ -775,7 +781,7 @@ def test_identical_no_trade_lines_are_printed_once(tmp_path, capsys):
 
     assert dry.run() == 0
 
-    assert capsys.readouterr().out.splitlines() == [
+    assert capsys.readouterr().out.splitlines() == RESTARTED + [
         "15:23:00  no trade: outside_entry_hours",
         "15:26:00  no trade: index_missing, no_quotes",
         "15:28:00  no trade: outside_entry_hours",
@@ -786,10 +792,10 @@ def test_identical_no_trade_lines_are_printed_once(tmp_path, capsys):
 
 def test_a_signal_between_two_equal_no_trade_lines_lets_both_show(tmp_path, capsys):
     dry = Dry(tmp_path, ist(9, 36, 30))
-    outcomes = iter(["no_trade", "no_trade", "published", "no_trade", "stop"])
+    outcomes = ["no_trade", "no_trade", "published", "no_trade", "stop"]  # one a cycle
 
     def data_at(now):
-        step = next(outcomes)
+        step = outcomes[int((now - ist(9, 36, 30)).total_seconds() // 60)]
         if step == "stop":
             raise KeyboardInterrupt
         return market(now, closes=(UP,)) if step == "published" else market(now, quotes={})
@@ -811,7 +817,7 @@ def test_every_decision_that_cannot_be_stored_is_one_line_and_run_goes_on(tmp_pa
 
     assert dry.run() == 0
 
-    lines = capsys.readouterr().out.splitlines()
+    lines = capsys.readouterr().out.splitlines()[len(RESTARTED):]
     assert lines[:2] == [
         "15:28:00  no trade: decision not stored: OSError",
         "15:29:00  no trade: decision not stored: OSError",
@@ -825,7 +831,7 @@ def test_a_line_that_cannot_be_made_does_not_stop_run(tmp_path, monkeypatch, cap
 
     assert dry.run() == 0
 
-    lines = capsys.readouterr().out.splitlines()
+    lines = capsys.readouterr().out.splitlines()[len(RESTARTED):]
     assert lines[:2] == ["15:28:00  cycle failed: RuntimeError", "15:29:00  cycle failed: RuntimeError"]
     assert SECRET not in "".join(lines)
 
@@ -844,9 +850,93 @@ def test_run_waits_for_the_open_and_decides_once_a_cycle(tmp_path, capsys):
 
     assert dry.slept == [60.0, 60.0, 30.0, 60.0]
     assert [record.at for record in dry.wing.decisions()] == [ist(9, 15), ist(9, 16)]
-    lines = capsys.readouterr().out.splitlines()
+    lines = capsys.readouterr().out.splitlines()[len(RESTARTED):]
     assert lines[0] == "Waiting for the market to open at 09:15 IST."
     assert lines[1] == "09:15:00  no trade: outside_entry_hours" and len(lines) == 3
+
+
+def test_run_watches_an_open_signal_every_few_seconds_between_cycles_and_prints_its_alerts(tmp_path, capsys):
+    start = ist(9, 36, 30)
+
+    def data_at(now):
+        data = market(now)
+        if now >= start + timedelta(seconds=9):  # the call falls to its stop
+            data.quotes[CALL] = quote(CALL, now, bid=91.0)
+        return data
+
+    dry = Dry(tmp_path, start, data_at)
+
+    def until_nine_thirty_eight(seconds):
+        if dry.clock() >= ist(9, 38):
+            raise KeyboardInterrupt
+        Dry.sleep(dry, seconds)
+
+    dry.sleep = until_nine_thirty_eight
+
+    assert dry.run() == 130
+
+    assert dry.slept[:3] == [3.0, 3.0, 3.0]  # filled, then watched every 3 s (the baseline too, silently)
+    out = capsys.readouterr().out
+    assert out.count("SIGNAL 20261127-0936-01") == 1
+    assert "STOP reached 20261127-0936-01: NIFTY26D0125800CE" in out
+    assert "Buyers are bidding 91.00 as of 09:36:39 IST. Stop 91.35." in out
+    (made, pair) = dry.wing.signals()
+    assert (made.state, made.exit_reason, made.exit_price) == ("exited", "stop", 91.0)
+    assert pair.paired_with == made.signal_id
+
+
+def test_a_watcher_failure_is_one_line_and_watching_goes_on(tmp_path, monkeypatch, capsys):
+    from app.signals.watcher import Watcher
+
+    dry = Dry(tmp_path, ist(15, 28), quiet)
+    monkeypatch.setattr(Watcher, "tick", raising(RuntimeError(SECRET)))
+
+    assert dry.run() == 0
+
+    lines = capsys.readouterr().out.splitlines()
+    assert lines.count("15:28:00  watch failed: RuntimeError") == 1
+    assert lines.count("15:29:00  watch failed: RuntimeError") == 1
+    assert SECRET not in "\n".join(lines)
+
+
+def test_at_the_close_a_signal_still_open_is_unscored(tmp_path, capsys):
+    dry = Dry(tmp_path, ist(15, 29), lambda now: market(now, closes=(QUIET,), quotes={}))
+    dry.wing.store.add_signal(stored_signal("20261127-0931-01", state="filled", fill_price=100.0, kind="baseline"))
+
+    assert dry.run() == 0
+
+    assert dry.wing.store.signal("20261127-0931-01").state == "unscored"
+    assert dry.wing.store.open_signals() == []
+
+
+def test_a_signal_from_an_earlier_day_is_closed_when_run_starts(tmp_path, capsys):
+    dry = Dry(tmp_path, ist(9, 0), quiet)
+    dry.wing.store.add_signal(stored_signal("20261126-0931-01", state="pending", created_at=ist(9, 31, day=26),
+                                            valid_until=ist(9, 34, day=26), time_stop=ist(15, 10, day=26)))
+    dry.sleep = interrupt
+
+    assert dry.run() == 130
+
+    assert dry.wing.store.signal("20261126-0931-01").state == "expired"
+    out = capsys.readouterr().out
+    assert out.index("EXPIRED 20261126-0931-01") < out.index("Watcher restarted. Nothing is open.")
+
+
+def test_run_with_alerts_sent_in_the_background_prints_the_same_before_it_stops(tmp_path, capsys):
+    dry = Dry(tmp_path, ist(9, 36, 30), background=True)
+    dry.sleep = interrupt
+
+    assert dry.run() == 130
+
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[-1] == "Stopped."
+    assert sorted(lines[:-1]) == sorted(RESTARTED + [
+        "DRY RUN, do not trade",
+        "SIGNAL 20261127-0936-01  published 09:36:30 IST  valid until 09:39:30 IST   evidence: UNPROVEN",
+        "NIFTY 01-Dec 25800 CE   BUY 1 lot (65)   limit 140.55   stop 91.35   target 238.95",
+        "Symbol NIFTY26D0125800CE",
+        "Full premium 9135.75 + costs   Loss at stop 3198.00 + costs   Exit by 15:10 IST   Wrong if NIFTY < 25620",
+    ])
 
 
 @pytest.mark.parametrize("start", [ist(10, 0, day=28), ist(8, 0, day=24), ist(15, 30)])
@@ -855,7 +945,7 @@ def test_run_stops_when_there_is_nothing_to_decide(tmp_path, capsys, start):
 
     assert dry.run() == 0
 
-    assert len(capsys.readouterr().out.splitlines()) == 1 and dry.slept == []
+    assert len(capsys.readouterr().out.splitlines()) == len(RESTARTED) + 1 and dry.slept == []
 
 
 def test_run_refuses_without_the_years_holidays(tmp_path, capsys):

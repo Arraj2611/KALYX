@@ -1,0 +1,481 @@
+"""Following open signals after they are made: whether they fill, when they exit, and what the owner is told.
+
+Nothing here places an order. Two records are kept apart. The system's own (every kind of signal): bought at the ask
+while the limit is valid, sold at the bid on the first exit that holds. The owner's (published signals only): from
+the price they reported paying, with their own stop and target. Alerts go only to the owner of a published signal,
+on the owner's track once they reported taking it, else on the system's track; a report of skipping or closing ends
+them. Blocked and baseline signals are followed by the same rules without a word.
+
+A price is never invented: without a bid and the index there is no exit, and that time counts towards lost data.
+Each change to a signal is written together with the alerts that tell of it, so neither is kept without the other.
+Alerts are sent by an ``AlertSender``; in the background it never holds up the watching. Only the watcher uses the
+market data client.
+"""
+
+from __future__ import annotations
+
+import threading
+from dataclasses import dataclass, replace
+from datetime import date, datetime, time, timedelta
+from decimal import ROUND_FLOOR, ROUND_HALF_UP, Decimal
+from typing import Callable, Literal, Optional, Sequence
+from zoneinfo import ZoneInfo
+
+from app.signals import notify
+from app.signals.models import Clock, DataError, MarketData, Quote
+from app.signals.settings import SignalSettings
+from app.signals.store import Alert, Outgoing, Signal, SignalStore
+
+_IST = ZoneInfo("Asia/Kolkata")
+_OPEN = ("pending", "filled")
+_EXITS = frozenset({"invalidated", "stop", "target", "time_exit"})  # one of these a signal and track
+
+_RETRY_SECONDS = (5, 10, 20, 30)  # after the 1st, 2nd, 3rd and every later failure in a row
+_PING_SECONDS = 60  # while alerts are not known to arrive and none is waiting
+_IDLE_SECONDS = 1.0  # the background sender looks for new alerts at least this often
+_LATE_SECONDS = 60  # an alert sent this long after it was made says so
+
+Mode = Literal["system", "owner", "silent"]
+
+
+# --- sending ------------------------------------------------------------------------------------------------------
+
+
+class AlertSender:
+    """Sends the alerts waiting in the store, oldest first, and records each attempt.
+
+    A failure stops the round, so no alert overtakes an earlier one, and the next round waits longer each time.
+    While no delivery is known to have arrived and nothing waits, it pings. ``alerts_ok`` is the result of the last
+    real attempt: false until one arrives. In the background it runs on its own thread and never uses market data.
+    """
+
+    def __init__(self, store: SignalStore, notifier, clock: Clock, out: Callable[[str], None], *,
+                 background: bool) -> None:
+        self._store = store
+        self._notifier = notifier
+        self._clock = clock
+        self._out = out
+        self._ok: Optional[bool] = None
+        self._failures = 0
+        self._next_try: Optional[datetime] = None
+        # The first alert (on a start, the restart announcement) is the first real test; a ping only follows it.
+        self._next_ping: Optional[datetime] = clock() + timedelta(seconds=_PING_SECONDS)
+        self._wake = threading.Event()
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        if background:
+            self._thread = threading.Thread(target=self._loop, name="alert-sender", daemon=True)
+            self._thread.start()
+
+    def alerts_ok(self) -> bool:
+        return self._ok is True
+
+    def wake(self) -> None:
+        """New alerts are waiting: in the background, look now; otherwise send them before returning."""
+        if self._thread is None:
+            self.pump()
+        else:
+            self._wake.set()
+
+    def pump(self, *, now_or_never: bool = False) -> None:
+        """One round. ``now_or_never`` tries what waits even before the wait after a failure is over."""
+        try:
+            self._round(now_or_never)
+        except Exception as error:  # its text could hold anything, so only its type
+            self._say(f"{notify.india_time(self._clock())}  alert sending failed: {type(error).__name__}")
+
+    def close(self, wait_seconds: float) -> list[str]:
+        """Try once more to send what waits, waiting at most ``wait_seconds``; one line for each alert still not
+        delivered. Those stay in the store and are tried again on the next start."""
+        if self._thread is None:
+            self.pump(now_or_never=True)
+        else:
+            self._stop.set()
+            self._wake.set()
+            self._thread.join(wait_seconds)
+        return [
+            f"Not delivered: {alert.kind} {alert.signal_id or '-'} ({alert.track}), made at "
+            f"{notify.india_time(alert.at)} IST"
+            for alert in self._store.undelivered_alerts()
+        ]
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            self.pump()
+            self._wake.wait(_IDLE_SECONDS)
+            self._wake.clear()
+        self.pump(now_or_never=True)
+
+    def _round(self, now_or_never: bool) -> None:
+        now = self._clock()
+        waiting = self._store.undelivered_alerts()
+        if not waiting:
+            if self._ok is not True and now >= self._next_ping:
+                self._ok = bool(self._notifier.ping())
+                self._next_ping = self._clock() + timedelta(seconds=_PING_SECONDS)
+            return
+        if not now_or_never and self._next_try is not None and now < self._next_try:
+            return
+        for alert in waiting:
+            if self._stop.is_set() and not now_or_never:
+                return
+            if alert.stale_after is not None and now > alert.stale_after:
+                self._store.drop_alert(alert.id, now)
+                self._say(f"{notify.india_time(now)}  alert not sent, out of date: {alert.kind} {alert.signal_id}")
+                continue
+            delivered = bool(self._notifier.send(_with_lateness(alert, now)))
+            self._store.mark_delivery(alert.id, delivered, self._clock())
+            self._ok = delivered
+            if not delivered:
+                self._failures += 1
+                wait = _RETRY_SECONDS[min(self._failures, len(_RETRY_SECONDS)) - 1]
+                self._next_try = self._clock() + timedelta(seconds=wait)
+                self._next_ping = self._next_try
+                return
+        self._failures = 0
+        self._next_try = None
+
+    def _say(self, text: str) -> None:
+        try:
+            self._out(text)
+        except Exception:  # a console that fails must not stop the sending
+            pass
+
+
+def _with_lateness(alert: Alert, now: datetime) -> str:
+    if (now - alert.at).total_seconds() <= _LATE_SECONDS:
+        return alert.text
+    made = alert.at.astimezone(_IST)
+    return f"{alert.text}\n(Sent late: made at {made:%H:%M:%S} IST on {made:%d-%b}.)"
+
+
+# --- watching -----------------------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _Market:
+    """What one tick saw. ``None`` for what could not be had."""
+
+    now: datetime
+    quotes: dict[str, Optional[Quote]]
+    index: Optional[float]
+
+
+@dataclass(frozen=True)
+class _Followed:
+    signal: Signal
+    mode: Mode
+    paid: Optional[float]  # the owner's reported price, on the owner's track
+
+    @property
+    def track(self) -> Optional[str]:
+        return None if self.mode == "silent" else self.mode
+
+
+class Watcher:
+    """``tick`` follows every open signal once; ``announce_restart`` says once what is open. ``watching`` is
+    whether the last tick found anything to quote."""
+
+    def __init__(self, data: MarketData, store: SignalStore, notifier, clock: Clock, settings: SignalSettings, *,
+                 background: bool = False, out: Callable[[str], None] = print) -> None:
+        self._data = data
+        self._store = store
+        self._clock = clock
+        self._settings = settings
+        self._out = out
+        self._sender = AlertSender(store, notifier, clock, out, background=background)
+        self._last_usable: dict[str, datetime] = {}  # signal id: when it last had a bid and the index
+        self._ticks: dict[str, Decimal] = {}  # symbol: price step, from the instrument list
+        self._no_tick_said: set[str] = set()
+        self._last_heartbeat: Optional[datetime] = None
+        self._announced = False
+        self.watching = False
+
+    def alerts_ok(self) -> bool:
+        """Whether the last real attempt to deliver an alert arrived."""
+        return self._sender.alerts_ok()
+
+    def close(self, wait_seconds: float) -> list[str]:
+        """Stop sending, after one more try bounded by ``wait_seconds``; a line for each alert not delivered."""
+        return self._sender.close(wait_seconds)
+
+    def announce_restart(self) -> None:
+        """Close what an earlier day left open, then say what is being watched. Only the first call does it."""
+        if self._announced:
+            return
+        self._announced = True
+        now = self._clock()
+        self._close_earlier_days(now)
+        visible = [f.signal for f in self._followed(now) if self._visible(f, now)]
+        self._store.queue_alerts([Outgoing("", "all", "restarted", notify.msg_restarted(visible), now, once=False)])
+        self._last_heartbeat = now
+        self._sender.wake()
+
+    def tick(self) -> None:
+        now = self._clock()
+        self._close_earlier_days(now)
+        followed = self._followed(now)
+        quoted = [f for f in followed if self._quoted(f, now)]
+        market = self._look(quoted, now)
+        for gone in self._last_usable.keys() - {f.signal.signal_id for f in quoted}:
+            del self._last_usable[gone]
+        after = [self._follow(f, market) for f in followed]
+        self._heartbeat([f.signal for f in after if self._visible(f, now)], now)
+        self.watching = any(self._quoted(f, now) for f in after)
+        self._sender.wake()
+
+    # --- what is followed -----------------------------------------------------------------------------------------
+
+    def _followed(self, now: datetime) -> list[_Followed]:
+        """Every open signal, and every published one of today: a closed one may still owe its limit notice, and
+        the owner may hold one the system never filled."""
+        today = _day(now)
+        found = {s.signal_id: s for s in self._store.open_signals()}
+        for made in self._store.signals_on(today, "published"):
+            found.setdefault(made.signal_id, made)
+        return [self._mode(made) for made in sorted(found.values(), key=lambda s: (s.created_at, s.signal_id))]
+
+    def _mode(self, made: Signal) -> _Followed:
+        if made.kind != "published":
+            return _Followed(made, "silent", None)
+        reports = self._store.reports(made.signal_id)  # written by the owner's commands, so read every time
+        actions = {report.action for report in reports}
+        if actions & {"skipped", "closed"}:
+            return _Followed(made, "silent", None)
+        took = [report for report in reports if report.action == "took"]
+        if took:
+            return _Followed(made, "owner", took[-1].price)
+        return _Followed(made, "system", None)
+
+    def _owner_open(self, f: _Followed, now: datetime) -> bool:
+        made = f.signal
+        return f.mode == "owner" and _day(made.created_at) == _day(now) and now < self._at(made, self._settings.close_at)
+
+    def _quoted(self, f: _Followed, now: datetime) -> bool:
+        return f.signal.state in _OPEN or self._owner_open(f, now)
+
+    def _visible(self, f: _Followed, now: datetime) -> bool:
+        """Open, and something the owner hears about."""
+        return (f.mode == "system" and f.signal.state in _OPEN) or self._owner_open(f, now)
+
+    def _look(self, quoted: Sequence[_Followed], now: datetime) -> _Market:
+        """Each symbol once, and the index once. What cannot be had is ``None`` and the rest goes on."""
+        quotes: dict[str, Optional[Quote]] = {}
+        for symbol in dict.fromkeys(f.signal.symbol for f in quoted):
+            try:
+                quotes[symbol] = self._data.quote(symbol)
+            except DataError:
+                quotes[symbol] = None
+        index = None
+        if quoted:
+            try:
+                index = self._data.index_price()
+            except DataError:
+                index = None
+        return _Market(now, quotes, index)
+
+    # --- one signal -----------------------------------------------------------------------------------------------
+
+    def _follow(self, f: _Followed, market: _Market) -> _Followed:
+        made, track, now = f.signal, f.track, market.now
+        quote = market.quotes.get(made.symbol)
+        bid = None if quote is None else quote.bid
+        usable = bid is not None and market.index is not None
+        sent = self._store.alert_kinds(made.signal_id, track) if track else set()
+        alerts: list[Outgoing] = []
+
+        def say(kind: str, text: str, stale_after: Optional[datetime] = None) -> None:
+            if track and kind not in sent:
+                sent.add(kind)
+                alerts.append(Outgoing(made.signal_id, track, kind, text, now, stale_after))
+
+        system = f.mode == "system"
+        if system and made.state == "pending" and now <= made.valid_until:
+            say("signal", notify.msg_signal(made), stale_after=made.valid_until)
+        if self._quoted(f, now):
+            self._lost_data(made, usable, now, sent, say)
+
+        # The system's own record.
+        changed: dict = {}
+        if made.state == "pending":
+            ask = None if quote is None else quote.ask
+            if (ask is not None and ask <= made.limit and now <= made.valid_until
+                    and quote.received_at <= made.valid_until):
+                changed = dict(state="filled", fill_price=ask)
+            elif now > made.valid_until:
+                changed = dict(state="expired")
+                if system:
+                    say("expired", notify.msg_expired(made))
+            if changed:
+                made = self._save(made, changed, alerts)
+        if system and made.fill_price is not None and now > made.valid_until:
+            say("limit_ended", notify.msg_limit_ended(made))
+        if made.state == "filled":
+            reason = self._exit_reason(made, made.stop, made.target, bid, market.index) if usable else None
+            if reason is None and usable and now >= made.time_stop:
+                reason = "time"
+            if system:
+                self._time_and_exit_alerts(made, reason, bid, market, sent, say, level=None, system_fill=True)
+            if reason is not None:
+                changed = dict(state="exited", exit_price=bid, exit_reason=reason)
+            elif now >= self._at(made, self._settings.close_at):
+                changed = dict(state="unscored", exit_reason="data_gap")
+            else:
+                changed = {}
+            made = self._save(made, changed, alerts)
+
+        # The owner's own trade.
+        if self._owner_open(f, now):
+            self._follow_owner(f, made, bid, usable, market, sent, say)
+        self._save(made, {}, alerts)
+        return replace(f, signal=made)
+
+    def _follow_owner(self, f, made, bid, usable, market, sent, say) -> None:
+        levels = self._owner_levels(made, f.paid)
+        if levels is None:
+            return
+        stop, target = levels
+        if f.paid is not None:
+            say("levels", notify.msg_owner_levels(made, f.paid, stop, target))
+        reason = self._exit_reason(made, stop, target, bid, market.index) if usable else None
+        self._time_and_exit_alerts(made, reason, bid, market, sent, say, level=(stop, target), system_fill=False)
+
+    def _time_and_exit_alerts(self, made, reason, bid, market, sent, say, *, level, system_fill) -> None:
+        now = market.now
+        if self._at(made, self._settings.warn_at) <= now < made.time_stop:
+            say("time_warning", notify.msg_time_warning(made, system_fill=system_fill))
+        if sent & _EXITS:
+            return
+        stop, target = level if level is not None else (None, None)
+        if reason == "invalidated":
+            say("invalidated", notify.msg_invalidated(made, market.index, now, system_fill=system_fill))
+        elif reason == "stop":
+            say("stop", notify.msg_stop(made, bid, _seen(market, made), level=stop, system_fill=system_fill))
+        elif reason == "target":
+            say("target", notify.msg_target(made, bid, _seen(market, made), level=target, system_fill=system_fill))
+        elif now >= made.time_stop:
+            seen = None if bid is None else _seen(market, made)
+            say("time_exit", notify.msg_time_exit(made, bid, seen, system_fill=system_fill))
+
+    def _lost_data(self, made: Signal, usable: bool, now: datetime, sent: set, say) -> None:
+        """Lost once nothing usable was seen for the set time, also when that time passed between two ticks;
+        back at the first usable quote after. Each is said once a signal and track."""
+        last = self._last_usable.setdefault(made.signal_id, now)
+        if (now - last).total_seconds() >= self._settings.data_lost_seconds and "data_lost" not in sent:
+            say("data_lost", notify.msg_data_lost(made))
+        if usable:
+            if "data_lost" in sent and "data_back" not in sent:
+                say("data_back", notify.msg_data_back(made))
+            self._last_usable[made.signal_id] = now
+
+    @staticmethod
+    def _exit_reason(made: Signal, stop: float, target: float, bid: float, index: float) -> Optional[str]:
+        """The first that holds: the index at or past the level that proves the signal wrong, the stop, the
+        target. Time is the caller's."""
+        wrong = index <= made.invalidation if made.direction == "UP" else index >= made.invalidation
+        if wrong:
+            return "invalidated"
+        if bid <= stop:
+            return "stop"
+        if bid >= target:
+            return "target"
+        return None
+
+    def _owner_levels(self, made: Signal, paid: Optional[float]) -> Optional[tuple[float, float]]:
+        """Stop the set fraction below the price paid, down to the tick; target the set multiple of that risk
+        above it. Without a price, the signal's own."""
+        if paid is None:
+            return made.stop, made.target
+        tick = self._tick(made)
+        if tick is None:
+            return None
+        price = Decimal(str(paid))
+        stop = _to_tick(price * (1 - Decimal(str(self._settings.stop_pct))), tick, ROUND_FLOOR)
+        target = _to_tick(price + Decimal(str(self._settings.target_r)) * (price - stop), tick, ROUND_HALF_UP)
+        return float(stop), float(target)
+
+    def _tick(self, made: Signal) -> Optional[Decimal]:
+        if made.symbol not in self._ticks:
+            try:
+                for contract in self._data.contracts(_day(made.created_at)):
+                    self._ticks.setdefault(contract.symbol, Decimal(str(contract.tick)))
+            except DataError:
+                pass
+        tick = self._ticks.get(made.symbol)
+        if tick is None and made.signal_id not in self._no_tick_said:
+            self._no_tick_said.add(made.signal_id)
+            self._say(f"{notify.india_time(self._clock())}  {made.signal_id}: no price step for {made.symbol} "
+                      "in the instrument list yet; your levels wait for it")
+        return tick
+
+    def _save(self, made: Signal, changed: dict, alerts: list[Outgoing]) -> Signal:
+        """Write the change and the alerts queued so far in one transaction."""
+        if changed:
+            self._store.update_signal(made.signal_id, alerts=list(alerts), **changed)
+            made = replace(made, **changed)
+        elif alerts:
+            self._store.queue_alerts(list(alerts))
+        alerts.clear()
+        return made
+
+    # --- the day --------------------------------------------------------------------------------------------------
+
+    def _close_earlier_days(self, now: datetime) -> None:
+        """A signal still open from an earlier day can no longer be followed: unfilled, it expired; filled, it is
+        unscored for the gap. The owner of a published one is told once."""
+        today = _day(now)
+        for made in self._store.open_signals():
+            if _day(made.created_at) >= today:
+                continue
+            f = self._mode(made)
+            track = f.track
+            sent = self._store.alert_kinds(made.signal_id, track) if track else set()
+            alerts = []
+            if made.state == "pending":
+                changed = dict(state="expired")
+                if track and "expired" not in sent:
+                    alerts.append(Outgoing(made.signal_id, track, "expired", notify.msg_expired(made), now))
+            else:
+                changed = dict(state="unscored", exit_reason="data_gap")
+                if track and not sent & _EXITS:
+                    text = notify.msg_time_exit(made, system_fill=track == "system")
+                    alerts.append(Outgoing(made.signal_id, track, "time_exit", text, now))
+            self._store.update_signal(made.signal_id, alerts=alerts, **changed)
+
+    def _heartbeat(self, visible: list[Signal], now: datetime) -> None:
+        if not visible:
+            self._last_heartbeat = None
+            return
+        if self._last_heartbeat is None:
+            self._last_heartbeat = now  # the signal itself has just been sent
+            return
+        every = timedelta(minutes=self._settings.heartbeat_minutes)
+        if now - self._last_heartbeat >= every:
+            self._store.queue_alerts([
+                Outgoing("", "all", "watching", notify.msg_watching(visible), now, stale_after=now + every, once=False)
+            ])
+            self._last_heartbeat = now
+
+    def _at(self, made: Signal, moment: time) -> datetime:
+        """That India time on the signal's day."""
+        return datetime.combine(_day(made.created_at), moment, tzinfo=_IST)
+
+    def _say(self, text: str) -> None:
+        try:
+            self._out(text)
+        except Exception:
+            pass
+
+
+def _day(moment: datetime) -> date:
+    return moment.astimezone(_IST).date()
+
+
+def _seen(market: _Market, made: Signal) -> datetime:
+    """When the quote shown was received."""
+    quote = market.quotes.get(made.symbol)
+    return market.now if quote is None else quote.received_at
+
+
+def _to_tick(price: Decimal, tick: Decimal, rounding: str) -> Decimal:
+    return (price / tick).to_integral_value(rounding=rounding) * tick

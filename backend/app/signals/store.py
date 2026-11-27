@@ -2,6 +2,9 @@
 
 One SQLite file. Times go in as UTC and are read back as aware UTC; a "day" is a day in India. What a signal said
 when it was made cannot be changed afterwards, only what happened to it.
+
+The owner's commands write reports from another process while the wing has the file open, so it is kept in WAL mode
+and every connection waits for a lock instead of failing. A file made before a column existed gets the column.
 """
 
 from __future__ import annotations
@@ -12,7 +15,10 @@ from pathlib import Path
 from typing import Literal, Optional, Sequence
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import JSON, Boolean, Date, DateTime, Float, Integer, String, create_engine, func, select
+from sqlalchemy import (
+    JSON, Boolean, Date, DateTime, Float, Integer, String, create_engine, event, func, inspect, select, text,
+)
+from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 from sqlalchemy.types import TypeDecorator
 
@@ -43,6 +49,7 @@ class Signal(Draft):
     exit_price: Optional[float] = None
     exit_reason: Optional[str] = None
     evidence: str = "UNPROVEN"
+    paired_with: Optional[str] = None  # on a baseline: the id of the rule's signal made in the same cycle
 
 
 @dataclass(frozen=True)
@@ -63,6 +70,36 @@ class Report:
     action: str
     price: Optional[float]
     at: datetime
+
+
+@dataclass(frozen=True)
+class Outgoing:
+    """An alert to be sent. With ``once``, a second alert of the same signal, track and kind is not queued.
+    ``stale_after``: past this time it is no longer sent. ``signal_id`` is empty for an alert about no one signal."""
+
+    signal_id: str
+    track: str  # "system", "owner", or "all" for an alert about no one signal
+    kind: str
+    text: str
+    at: datetime
+    stale_after: Optional[datetime] = None
+    once: bool = True
+
+
+@dataclass(frozen=True)
+class Alert:
+    """An alert as stored, with what became of it."""
+
+    id: int
+    signal_id: str
+    track: str
+    kind: str
+    text: Optional[str]
+    at: datetime
+    delivered: bool
+    attempts: int
+    stale_after: Optional[datetime]
+    dropped: bool
 
 
 class _UtcTime(TypeDecorator):
@@ -117,6 +154,7 @@ class _SignalRow(_Base):
     iv: Mapped[float] = mapped_column(Float, nullable=False)
     spread_pct: Mapped[float] = mapped_column(Float, nullable=False)
     reasons: Mapped[list] = mapped_column(JSON, nullable=False)
+    paired_with: Mapped[Optional[str]] = mapped_column(String)
 
 
 class _DecisionRow(_Base):
@@ -151,14 +189,27 @@ class _AlertRow(_Base):
     kind: Mapped[str] = mapped_column(String, nullable=False)
     at: Mapped[datetime] = mapped_column(_UtcTime, nullable=False)
     delivered: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    # Added for the outbox; a file made before them gets them, empty.
+    text: Mapped[Optional[str]] = mapped_column(String)
+    attempts: Mapped[Optional[int]] = mapped_column(Integer)
+    last_try_at: Mapped[Optional[datetime]] = mapped_column(_UtcTime)
+    stale_after: Mapped[Optional[datetime]] = mapped_column(_UtcTime)
+    dropped: Mapped[Optional[bool]] = mapped_column(Boolean)
+
+
+_LOCK_WAIT_SECONDS = 30
 
 
 class SignalStore:
+    """Safe to use from more than one thread: each call has its own session."""
+
     def __init__(self, path: Path) -> None:
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        engine = create_engine(f"sqlite:///{path.as_posix()}", connect_args={"timeout": 30})
+        engine = create_engine(f"sqlite:///{path.as_posix()}", connect_args={"timeout": _LOCK_WAIT_SECONDS})
+        event.listen(engine, "connect", _on_connect)
         _Base.metadata.create_all(engine)
+        _add_missing_columns(engine)
         self._sessions = sessionmaker(bind=engine, expire_on_commit=False)
 
     # --- decisions ------------------------------------------------------------------------------------------------
@@ -218,8 +269,9 @@ class SignalStore:
             wanted.append(_SignalRow.kind == kind)
         return self._signals(*wanted)
 
-    def update_signal(self, signal_id: str, /, **changed) -> None:
-        """Record what happened to a signal. Raises ``KeyError`` for an unknown id and ``ValueError`` for anything
+    def update_signal(self, signal_id: str, /, alerts: Sequence[Outgoing] = (), **changed) -> None:
+        """Record what happened to a signal, and queue the alerts that tell of it in the same transaction, so that
+        neither is kept without the other. Raises ``KeyError`` for an unknown id and ``ValueError`` for anything
         but its state, fill price, exit price and exit reason."""
         refused = sorted(changed.keys() - _MAY_CHANGE)
         if refused:
@@ -232,6 +284,7 @@ class SignalStore:
                 raise KeyError(f"no signal {signal_id}")
             for name, value in changed.items():
                 setattr(row, name, value)
+            _queue(session, alerts)
 
     def proposed_sides(self, day: date) -> set[str]:
         """The directions already published or blocked that day. Baselines are not proposals of the rule."""
@@ -286,6 +339,90 @@ class SignalStore:
         ).limit(1)
         with self._sessions() as session:
             return session.scalars(statement).first() is not None
+
+    def queue_alerts(self, alerts: Sequence[Outgoing]) -> list[int]:
+        """Queue them in one transaction; the ids of those queued, leaving out each kept to ``once`` that was
+        queued before."""
+        with self._sessions.begin() as session:
+            return _queue(session, alerts)
+
+    def alert_kinds(self, signal_id: str, track: str) -> set[str]:
+        """The kinds ever queued or sent for this signal and track."""
+        statement = select(_AlertRow.kind).where(_AlertRow.signal_id == signal_id, _AlertRow.track == track)
+        with self._sessions() as session:
+            return set(session.scalars(statement))
+
+    def undelivered_alerts(self) -> list[Alert]:
+        """Queued, neither delivered nor dropped, oldest first."""
+        statement = select(_AlertRow).where(
+            _AlertRow.delivered.is_(False), _AlertRow.text.is_not(None), _AlertRow.dropped.is_not(True),
+        ).order_by(_AlertRow.id)
+        with self._sessions() as session:
+            return [_alert(row) for row in session.scalars(statement)]
+
+    def mark_delivery(self, alert_id: int, delivered: bool, at: datetime) -> None:
+        """The result of one attempt to send it."""
+        with self._sessions.begin() as session:
+            row = session.get(_AlertRow, alert_id)
+            row.attempts = (row.attempts or 0) + 1
+            row.last_try_at = at
+            row.delivered = bool(delivered)
+
+    def drop_alert(self, alert_id: int, at: datetime) -> None:
+        """It is no longer to be sent."""
+        with self._sessions.begin() as session:
+            row = session.get(_AlertRow, alert_id)
+            row.dropped = True
+            row.last_try_at = at
+
+
+def _queue(session, alerts: Sequence[Outgoing]) -> list[int]:
+    queued = []
+    for alert in alerts:
+        if alert.once:
+            before = select(_AlertRow.id).where(
+                _AlertRow.signal_id == alert.signal_id, _AlertRow.track == alert.track, _AlertRow.kind == alert.kind,
+            ).limit(1)
+            if session.scalars(before).first() is not None:
+                continue
+        row = _AlertRow(
+            signal_id=alert.signal_id, track=alert.track, kind=alert.kind, at=alert.at, delivered=False,
+            text=alert.text, attempts=0, stale_after=alert.stale_after, dropped=False,
+        )
+        session.add(row)
+        session.flush()
+        queued.append(row.id)
+    return queued
+
+
+def _alert(row: _AlertRow) -> Alert:
+    return Alert(
+        id=row.id, signal_id=row.signal_id, track=row.track, kind=row.kind, text=row.text, at=row.at,
+        delivered=bool(row.delivered), attempts=row.attempts or 0, stale_after=row.stale_after,
+        dropped=bool(row.dropped),
+    )
+
+
+def _on_connect(connection, record) -> None:
+    """WAL lets the owner's commands write while this process reads; a lock is waited for, not failed on."""
+    cursor = connection.cursor()
+    try:
+        cursor.execute(f"PRAGMA busy_timeout = {_LOCK_WAIT_SECONDS * 1000}")
+        cursor.execute("PRAGMA journal_mode = WAL")
+    finally:
+        cursor.close()
+
+
+def _add_missing_columns(engine: Engine) -> None:
+    """Columns added to the tables since a file was made. Every added column may be empty."""
+    found = inspect(engine)
+    with engine.begin() as connection:
+        for table in _Base.metadata.sorted_tables:
+            have = {column["name"] for column in found.get_columns(table.name)}
+            for column in table.columns:
+                if column.name not in have:
+                    kind = column.type.compile(dialect=engine.dialect)
+                    connection.execute(text(f'ALTER TABLE "{table.name}" ADD COLUMN "{column.name}" {kind}'))
 
 
 def _utc(moment: datetime) -> datetime:

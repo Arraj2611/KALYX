@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from app.signals.store import Signal, SignalStore
+from app.signals.store import Outgoing, Signal, SignalStore
 
 IST = ZoneInfo("Asia/Kolkata")
 TODAY = date(2026, 11, 27)
@@ -259,3 +259,113 @@ def test_the_folder_of_the_database_is_made(tmp_path):
     SignalStore(tmp_path / "not" / "there" / "signals.db").add_signal(signal())
 
     assert (tmp_path / "not" / "there" / "signals.db").is_file()
+
+
+# --- the link between a baseline and its rule signal --------------------------------------------------------------
+
+
+def test_a_baseline_keeps_the_id_of_its_rule_signal(tmp_path):
+    store = at(tmp_path)
+    decide(store, NOW, signal(), signal("20261127-1035-02", kind="baseline", paired_with="20261127-1035-01"),
+           status="published")
+
+    assert at(tmp_path).signal("20261127-1035-02").paired_with == "20261127-1035-01"
+    assert at(tmp_path).signal("20261127-1035-01").paired_with is None
+
+
+def test_an_older_file_without_the_new_columns_is_brought_up_to_date(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "signals.db"
+    SignalStore(path).add_signal(signal())
+    with sqlite3.connect(path) as old:  # as a file made before the columns existed
+        old.execute("ALTER TABLE signal DROP COLUMN paired_with")
+        old.execute("ALTER TABLE alert DROP COLUMN text")
+
+    store = SignalStore(path)
+    store.add_signal(signal("20261127-1035-02", kind="baseline", paired_with="20261127-1035-01"))
+
+    assert store.signal("20261127-1035-01") == signal()
+    assert store.signal("20261127-1035-02").paired_with == "20261127-1035-01"
+    store.queue_alerts([Outgoing("20261127-1035-01", "system", "stop", "text", NOW)])
+    assert [a.text for a in store.undelivered_alerts()] == ["text"]
+
+
+def test_the_database_lets_another_process_write_while_it_is_open(tmp_path):
+    import sqlite3
+
+    store = at(tmp_path)
+    store.add_signal(signal())
+    with sqlite3.connect(tmp_path / "signals.db") as other:
+        assert other.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+
+
+# --- alerts waiting to go out -------------------------------------------------------------------------------------
+
+
+def outgoing(kind: str = "stop", signal_id: str = "20261127-1035-01", track: str = "system", **changed) -> Outgoing:
+    values = dict(signal_id=signal_id, track=track, kind=kind, text=f"{kind} text", at=NOW)
+    values.update(changed)
+    return Outgoing(**values)
+
+
+def test_an_alert_is_queued_once_per_signal_track_and_kind(tmp_path):
+    store = at(tmp_path)
+
+    first = store.queue_alerts([outgoing("stop"), outgoing("stop", track="owner")])
+    again = at(tmp_path).queue_alerts([outgoing("stop", text="other text"), outgoing("target")])
+
+    assert len(first) == 2 and len(again) == 1
+    waiting = at(tmp_path).undelivered_alerts()
+    assert [(a.track, a.kind, a.text) for a in waiting] == [
+        ("system", "stop", "stop text"), ("owner", "stop", "stop text"), ("system", "target", "target text")]
+    assert at(tmp_path).alert_kinds("20261127-1035-01", "system") == {"stop", "target"}
+
+
+def test_an_alert_not_kept_to_once_may_be_queued_again(tmp_path):
+    store = at(tmp_path)
+    store.queue_alerts([outgoing("watching", signal_id="", track="all", once=False)])
+    store.queue_alerts([outgoing("watching", signal_id="", track="all", once=False)])
+
+    assert len(store.undelivered_alerts()) == 2
+
+
+def test_a_change_and_its_alert_are_written_together(tmp_path, monkeypatch):
+    store = at(tmp_path)
+    store.add_signal(signal(state="filled", fill_price=140.55))
+
+    store.update_signal("20261127-1035-01", alerts=[outgoing("stop")], state="exited", exit_price=91.0,
+                        exit_reason="stop")
+
+    assert at(tmp_path).signal("20261127-1035-01").state == "exited"
+    assert [a.kind for a in at(tmp_path).undelivered_alerts()] == ["stop"]
+
+    with pytest.raises(ValueError):
+        store.update_signal("20261127-1035-01", alerts=[outgoing("target")], limit=1.0)
+    assert [a.kind for a in at(tmp_path).undelivered_alerts()] == ["stop"]
+
+
+def test_each_delivery_is_recorded_and_a_delivered_alert_no_longer_waits(tmp_path):
+    store = at(tmp_path)
+    (alert_id,) = store.queue_alerts([outgoing("stop")])
+
+    store.mark_delivery(alert_id, False, NOW + timedelta(seconds=3))
+    (waiting,) = at(tmp_path).undelivered_alerts()
+    assert (waiting.attempts, waiting.delivered) == (1, False)
+    assert not store.alert_sent("20261127-1035-01", "system", "stop")
+
+    store.mark_delivery(alert_id, True, NOW + timedelta(seconds=9))
+    assert at(tmp_path).undelivered_alerts() == []
+    assert at(tmp_path).alert_sent("20261127-1035-01", "system", "stop")
+
+
+def test_a_dropped_alert_no_longer_waits_and_was_not_sent(tmp_path):
+    store = at(tmp_path)
+    (alert_id,) = store.queue_alerts([outgoing("signal", stale_after=NOW)])
+    (waiting,) = store.undelivered_alerts()
+    assert waiting.stale_after == NOW
+
+    store.drop_alert(alert_id, NOW + timedelta(seconds=1))
+
+    assert at(tmp_path).undelivered_alerts() == []
+    assert not store.alert_sent("20261127-1035-01", "system", "signal")

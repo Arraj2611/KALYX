@@ -133,6 +133,18 @@ def test_expired_says_not_to_buy_and_what_to_do_if_the_order_filled_unseen():
     ]
 
 
+def test_limit_ended_after_a_system_fill_says_not_to_buy_now_and_that_alerts_follow_that_fill():
+    assert notify.msg_limit_ended(signal()).splitlines() == [
+        "LIMIT ENDED 20261127-0936-01: NIFTY26D0125800CE",
+        "Do not buy now. The limit of 140.55 was valid until 09:39:30 IST.",
+        "If your buy order is still waiting at the broker, cancel it.",
+        "If your order filled and you still hold it (check that your stop order has not filled): make sure a stop "
+        "order at 91.35 is waiting. Place one if there is none; do not add a second.",
+        EXPIRY_NOT_FILLED,
+        OWN_FILL,
+    ]
+
+
 def test_target_alert_in_full():
     assert notify.msg_target(signal(), 239.4, SEEN).splitlines() == [
         "TARGET reached 20261127-0936-01: NIFTY26D0125800CE",
@@ -286,7 +298,8 @@ def test_owner_levels_of_a_dry_run_signal_ask_for_no_stop_order():
 
 def every_message(made: Signal) -> list[str]:
     return [
-        notify.msg_signal(made), notify.msg_expired(made), notify.msg_target(made, 240.0, SEEN),
+        notify.msg_signal(made), notify.msg_expired(made), notify.msg_limit_ended(made),
+        notify.msg_target(made, 240.0, SEEN),
         notify.msg_stop(made, 90.0, SEEN), notify.msg_invalidated(made, 25600.0, SEEN), notify.msg_time_warning(made),
         notify.msg_time_exit(made), notify.msg_data_lost(made), notify.msg_data_back(made),
         notify.msg_owner_levels(made, 150.0, 97.5, 255.0),

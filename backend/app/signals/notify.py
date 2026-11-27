@@ -139,6 +139,21 @@ def msg_expired(sig: Signal) -> str:
     )
 
 
+def msg_limit_ended(sig: Signal) -> str:
+    """The limit has ended on a signal the system itself counted as filled, and the owner reported nothing. Alerts
+    go on following the system's fill, so unlike ``msg_expired`` it does not say the position is unwatched."""
+    return _about(
+        sig,
+        f"LIMIT ENDED {sig.signal_id}: {sig.symbol}",
+        f"Do not buy now. The limit of {sig.limit:.2f} was valid until {india_time(sig.valid_until)} IST.",
+        "If your buy order is still waiting at the broker, cancel it.",
+        f"If your order filled and you {_STILL_HOLD}: make sure a stop order at {sig.stop:.2f} is waiting. "
+        "Place one if there is none; do not add a second.",
+        f"If your order did not fill, do NOT sell, {_AND_CANCEL}",
+        _OWN_FILL,
+    )
+
+
 def msg_target(
     sig: Signal, price: float, at: datetime, *, level: Optional[float] = None, system_fill: bool = False
 ) -> str:
