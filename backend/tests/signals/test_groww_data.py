@@ -924,6 +924,34 @@ def test_a_key_with_stray_whitespace_is_sent_clean_and_removed_from_errors():
     _assert_scrubbed(failed.value, API_KEY, TOTP_SECRET)
 
 
+@pytest.mark.parametrize("bad", [
+    None, ["2026-11-27T09:25:00", 1.0, 2.0, 0, 1.5, 0, None], ["2026-11-27T09:25:00", "1.0", 2.0, 0.5, 1.5],
+    ["yesterday", 1.0, 2.0, 0.5, 1.5, 0, None], [f"Bearer {TOKEN}", 1.0, 2.0, 0.5, 1.5, 0, None],
+])
+def test_one_malformed_candle_is_skipped_and_counted_and_the_rest_are_kept(bad):
+    answer = {"candles": [*CANDLES["candles"], bad]}
+
+    candles = client(candles=answer).candles_5m(ist(26, 9, 15), ist(27, 9, 30))
+
+    assert [candle.close for candle in candles] == [25650.0, 25660.0]
+    assert candles.skipped == 1 and candles.problem.startswith("candle failed:") and TOKEN not in candles.problem
+
+
+def test_a_malformed_candle_is_reported_in_the_snapshots_errors():
+    from app.signals.models import CandleList
+    from app.signals.snapshot import take_snapshot
+    from tests.signals.test_cycle import BREAKOUT, market
+
+    data = market(BREAKOUT)
+    good = data.candles_5m
+    data.candles_5m = lambda start, end: CandleList(good(start, end), 2, "candle failed: ValueError: bad")
+
+    snap = take_snapshot(data, lambda: BREAKOUT, SETTINGS)
+
+    assert "candles: 2 malformed bar(s) skipped, first: candle failed: ValueError: bad" in snap.errors
+    assert snap.candles == take_snapshot(market(BREAKOUT), lambda: BREAKOUT, SETTINGS).candles
+
+
 def test_a_secret_echoed_in_an_answer_does_not_reach_the_error_text():
     echoed = {"candles": [[f"Bearer {TOKEN}", 1.0, 2.0, 0.5, 1.5, 0, None]]}
 

@@ -31,6 +31,16 @@ class Candle:
     close: float
 
 
+class CandleList(list):
+    """Candles as a source answered them, with how many of its bars could not be read and why the first could not.
+    A plain list of candles works wherever this does."""
+
+    def __init__(self, candles: Iterable[Candle] = (), skipped: int = 0, problem: str = "") -> None:
+        super().__init__(candles)
+        self.skipped = skipped
+        self.problem = problem
+
+
 def completed_candles(candles: Iterable[Candle], asked: datetime, settle_seconds: int) -> list[Candle]:
     """Those that had ended at least ``settle_seconds`` before ``asked``, the time they were asked for, in the order
     given. A candle fetched sooner may hold part values: the broker still changes it just after its end."""

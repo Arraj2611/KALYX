@@ -68,6 +68,9 @@ def take_snapshot(data: MarketData, clock: Clock, settings: SignalSettings) -> S
         errors.append(str(error))
     else:
         candles = completed_candles(fetched, asked, settings.candle_settle_seconds)
+        skipped = getattr(fetched, "skipped", 0)  # bars of the answer that could not be read
+        if skipped:
+            errors.append(f"candles: {skipped} malformed bar(s) skipped, first: {getattr(fetched, 'problem', '')}")
 
     contracts: list[Contract] = []
     greeks: dict[str, dict] = {}
@@ -214,7 +217,35 @@ def load_snapshot(events: EventStore, key: str) -> Snapshot:
     item = events.latest(_KIND, datetime.fromisoformat(key), key_prefix=key)
     if item is None or item.key != key:
         raise KeyError(f"no snapshot {key}")
-    stored = item.payload
+    return _from_payload(item.payload)
+
+
+def previous_snapshot(events: EventStore, snap: Snapshot) -> Optional[Snapshot]:
+    """The snapshot stored last before ``snap`` on the same India day, or ``None``."""
+    item = events.latest(_KIND, snap.taken_at - timedelta(microseconds=1))
+    if item is None:
+        return None
+    before = _from_payload(item.payload)
+    same_day = before.taken_at.astimezone(_IST).date() == snap.taken_at.astimezone(_IST).date()
+    return before if same_day and before.taken_at < snap.taken_at else None
+
+
+def index_frozen(before: Optional[Snapshot], snap: Snapshot) -> bool:
+    """Whether the index of ``snap`` is stuck: exactly the value of the snapshot before it while an option quoted in
+    both traded again in between. When the options did not trade either, the market is quiet, not the index stuck."""
+    if before is None or before.index_price is None or snap.index_price is None:
+        return False
+    if before.index_price != snap.index_price:
+        return False
+    for symbol, now in snap.quotes.items():
+        then = before.quotes.get(symbol)
+        if then is not None and then.last_trade_time is not None and now.last_trade_time is not None \
+                and now.last_trade_time > then.last_trade_time:
+            return True
+    return False
+
+
+def _from_payload(stored: dict) -> Snapshot:
     return Snapshot(
         taken_at=datetime.fromisoformat(stored["taken_at"]),
         index_price=stored["index_price"],

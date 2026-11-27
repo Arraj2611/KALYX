@@ -50,7 +50,7 @@ pytest-asyncio==0.21.1
 httpx==0.25.2
 
 # Groww
-growwapi>=1.5.0
+growwapi==1.5.0
 pyotp>=2.9.0
 
 # Alerting

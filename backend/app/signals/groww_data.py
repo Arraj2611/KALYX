@@ -26,7 +26,7 @@ from growwapi import GrowwAPI
 from growwapi.groww.exceptions import GrowwAPIAuthenticationException, GrowwAPIAuthorisationException
 from pydantic import SecretStr
 
-from app.signals.models import Candle, Clock, Contract, DataError, Quote
+from app.signals.models import Candle, CandleList, Clock, Contract, DataError, Quote
 from app.signals.settings import SignalSettings
 
 _IST = ZoneInfo("Asia/Kolkata")
@@ -163,7 +163,18 @@ class GrowwData:
             timeout=_REQUEST_TIMEOUT_SECONDS,
         ))
         with self._reading("candles"):
-            return sorted((_candle(row) for row in _a(list, answer["candles"])), key=lambda candle: candle.start)
+            rows = _a(list, answer["candles"])
+        good: list[Candle] = []
+        problem = ""
+        for row in rows:  # one bar that cannot be read is skipped, not the whole answer
+            try:
+                good.append(_candle(row))
+            except Exception as error:
+                problem = problem or self._describe("candle", error)
+        skipped = len(rows) - len(good)
+        if rows and not good:
+            raise DataError(f"candles: none of {skipped} could be read; first: {problem}"[:_ERROR_TEXT_LIMIT])
+        return CandleList(sorted(good, key=lambda candle: candle.start), skipped, problem)
 
     def strikes(self, expiry: date) -> dict[float, dict[str, str]]:
         return {strike: dict(symbols) for strike, symbols in self._chain(expiry)[1].items()}
