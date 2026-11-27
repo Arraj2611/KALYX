@@ -30,6 +30,7 @@ DATA_DIR = _BACKEND / "data" / "signals"  # git-ignored: the instrument cache an
 
 _IST = ZoneInfo("Asia/Kolkata")
 _LONGEST_WAIT_SECONDS = 60.0  # before the open the clock is looked at this often, so a computer that slept recovers
+_SHOWN_ERROR_LENGTH = 200  # of the first error, on a snapshot's line
 
 
 class SetupError(RuntimeError):
@@ -111,15 +112,22 @@ def _record_once(deps: Deps) -> None:
         _say(_line(snap, deps.settings))
     except Exception as error:
         # A DataError's text has the secrets removed; any other error's text could hold anything, so only its type.
-        reason = " ".join(str(error).split()) if isinstance(error, DataError) else type(error).__name__
+        reason = _one_line(str(error)) if isinstance(error, DataError) else type(error).__name__
         _say(f"{_india_time(deps.clock())}  cycle failed: {reason}")
 
 
 def _line(snap: Snapshot, settings: SignalSettings) -> str:
     index = "-" if snap.index_price is None else f"{snap.index_price:.2f}"
     usable = len(usable_contracts(snap, snap.taken_at, settings))
-    return (f"{_india_time(snap.taken_at)}  index {index}  expiry {snap.expiry.isoformat()}  "
+    line = (f"{_india_time(snap.taken_at)}  index {index}  expiry {snap.expiry.isoformat()}  "
             f"usable {usable} of {len(snap.quotes)}  errors {len(snap.errors)}")
+    if snap.errors:  # why, without opening the database; these texts come from DataError, so hold no secret
+        line += f": {_one_line(snap.errors[0])[:_SHOWN_ERROR_LENGTH]}"
+    return line
+
+
+def _one_line(text: str) -> str:
+    return " ".join(text.split())
 
 
 def _india_time(moment: datetime) -> str:

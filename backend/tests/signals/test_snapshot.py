@@ -474,7 +474,7 @@ def test_the_line_counts_usable_quotes_and_errors(tmp_path, capsys):
     assert Run(tmp_path, start, data).record() == 0
 
     assert capsys.readouterr().out.splitlines()[0] == (
-        "15:29:00  index 25691.25  expiry 2026-12-01  usable 30 of 31  errors 1")
+        "15:29:00  index 25691.25  expiry 2026-12-01  usable 30 of 31  errors 1: NIFTY01DEC25700CE: quote failed")
 
 
 def test_a_snapshot_without_an_index_price_is_still_saved(tmp_path, capsys):
@@ -485,7 +485,25 @@ def test_a_snapshot_without_an_index_price_is_still_saved(tmp_path, capsys):
 
     assert len(run.saved()) == 1
     assert capsys.readouterr().out.splitlines()[0] == (
-        "15:29:00  index -  expiry 2026-12-01  usable 0 of 0  errors 1")
+        "15:29:00  index -  expiry 2026-12-01  usable 0 of 0  errors 1: index price: none given")
+
+
+def test_the_line_shows_the_first_error_only_on_one_line_and_cut_short(tmp_path, capsys):
+    start = ist(11, 27, 15, 29)
+
+    class Failing(FakeData):
+        def index_price(self):
+            raise DataError("Groww login failed:\n  Refused \t" + "x" * 300)
+
+        def candles_5m(self, start, end):
+            raise DataError("candles failed")
+
+    assert Run(tmp_path, start, market(start, cls=Failing)).record() == 0
+
+    first, closed = capsys.readouterr().out.splitlines()
+    shown = "Groww login failed: Refused " + "x" * 172  # 200 characters
+    assert first == f"15:29:00  index -  expiry 2026-12-01  usable 0 of 0  errors 2: {shown}"
+    assert "closed" in closed
 
 
 def test_the_time_a_cycle_took_comes_out_of_the_wait(tmp_path):
