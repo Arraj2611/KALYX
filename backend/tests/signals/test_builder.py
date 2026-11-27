@@ -291,7 +291,7 @@ def test_just_before_the_time_exit_a_draft_is_still_built():
 
 # --- the risk check -----------------------------------------------------------------------------------------------
 
-LIMITED = replace(S, max_premium=10_000.0, daily_loss_stop=5_000.0)
+LIMITED = replace(S, max_premium=10_000.0, daily_loss_stop=20_000.0)
 CLEAR = RiskState(
     kill_on=False, open_signal=False, owner_position_open=False, published_today=0, alerts_ok=True, loss_today=0.0
 )
@@ -304,7 +304,7 @@ BLOCKS = [
     ("daily_signal_limit", {"published_today": 3}, {}),
     ("alerts_unavailable", {"alerts_ok": False}, {}),
     ("premium_over_limit", {}, {"max_premium": 9_000.0}),  # the draft's premium is 9135.75
-    ("daily_loss_stop", {"loss_today": 5_000.0}, {}),
+    ("daily_loss_stop", {"loss_today": 20_000.0}, {}),
 ]
 
 
@@ -341,11 +341,25 @@ def test_the_premium_limit_is_compared_with_the_full_premium(limit, expected):
     assert block_reason(draft(), CLEAR, replace(S, max_premium=limit)) == expected
 
 
-@pytest.mark.parametrize("lost, expected", [
-    (0.0, None), (4999.99, None), (5000.0, "daily_loss_stop"), (5000.01, "daily_loss_stop")
+@pytest.mark.parametrize("lost, stop, expected", [
+    (0.0, 20_000.0, None),
+    (10_864.25, 20_000.0, None),  # headroom exactly the premium of 9135.75: reaching the stop is allowed
+    (10_864.26, 20_000.0, "daily_loss_stop"),  # one paisa less
+    (0.0, 9_135.75, None),
+    (0.0, 9_135.74, "daily_loss_stop"),
+    (20_000.0, 20_000.0, "daily_loss_stop"),  # already at the stop
+    (20_000.01, 20_000.0, "daily_loss_stop"),
+    (0.1 + 0.2, 9_136.05, None),  # a float sum a hair above 0.30 counts as 0.30
 ])
-def test_the_daily_loss_stop_blocks_once_reached(lost, expected):
-    assert block_reason(draft(), replace(CLEAR, loss_today=lost), replace(S, daily_loss_stop=5000.0)) == expected
+def test_the_daily_loss_stop_counts_the_full_premium_of_the_new_signal(lost, stop, expected):
+    assert block_reason(draft(), replace(CLEAR, loss_today=lost), replace(S, daily_loss_stop=stop)) == expected
+
+
+@pytest.mark.parametrize("lost, expected", [(4999.99, None), (4999.999999999999, "daily_loss_stop")])
+def test_a_loss_is_compared_to_the_paisa(lost, expected):
+    free = replace(draft(), premium_total=0.0)  # so that only the loss already made can reach the stop
+
+    assert block_reason(free, replace(CLEAR, loss_today=lost), replace(S, daily_loss_stop=5000.0)) == expected
 
 
 def test_unset_limits_never_block():

@@ -22,6 +22,7 @@ from app.signals.snapshot import Snapshot, usable_contracts
 _IST = ZoneInfo("Asia/Kolkata")
 _UNDERLYING, _EXCHANGE = "NIFTY", "NSE"
 _LOTS = 1
+_PAISA = Decimal("0.01")
 
 
 @dataclass(frozen=True)
@@ -122,7 +123,11 @@ def build(snap: Snapshot, proposal: Proposal, now: datetime, settings: SignalSet
 
 def block_reason(draft: Draft, state: RiskState, settings: SignalSettings) -> Optional[str]:
     """Why ``draft`` must not be published, the first that applies, or ``None``. A limit that is not set never
-    blocks."""
+    blocks.
+
+    The daily loss stop blocks once the day's loss has reached it, and when losing the draft's full premium on top
+    would take the loss beyond it; reaching it exactly that way is allowed.
+    """
     if state.kill_on:
         return "kill_switch"
     if state.open_signal:
@@ -135,8 +140,10 @@ def block_reason(draft: Draft, state: RiskState, settings: SignalSettings) -> Op
         return "alerts_unavailable"
     if settings.max_premium is not None and draft.premium_total > settings.max_premium:
         return "premium_over_limit"
-    if settings.daily_loss_stop is not None and state.loss_today >= settings.daily_loss_stop:
-        return "daily_loss_stop"
+    if settings.daily_loss_stop is not None:
+        stop, lost = _to_paise(settings.daily_loss_stop), _to_paise(state.loss_today)
+        if lost >= stop or lost + _to_paise(draft.premium_total) > stop:
+            return "daily_loss_stop"
     return None
 
 
@@ -173,6 +180,11 @@ def _chain_row(contract: Contract, quote: Quote) -> ChainRow:
 def _exact(value: float) -> Decimal:
     """The number as written (140.55), not the binary fraction nearest to it."""
     return Decimal(str(value))
+
+
+def _to_paise(rupees: float) -> Decimal:
+    """An amount to the nearest paisa, so that the error of a float sum cannot decide a limit."""
+    return _exact(rupees).quantize(_PAISA, rounding=ROUND_HALF_UP)
 
 
 def _to_tick(price: Decimal, tick: Decimal, rounding: str) -> Decimal:
