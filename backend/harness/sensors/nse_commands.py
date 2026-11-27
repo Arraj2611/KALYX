@@ -15,13 +15,14 @@ Circuit breakers (backfill, daily and verify) also end a run, with a one-line me
   request of that kind and format resets it);
 - a day that would be NO_SESSION making a run of more than ``max_no_session_streak`` contiguous NO_SESSION session
   days (backfill and daily). The run is counted in the manifest, across runs: days settled earlier count, as do this
-  run's not-yet-settled ones and the listed weekend sessions. Every settled day of that run is put back to pending,
-  so a blanket 404 never settles history as holidays: the next ordinary run asks them again, and stops again while
-  the 404s go on.
+  run's not-yet-settled ones and the listed weekend sessions; a day with nothing held that is still undecided is passed
+  over, neither counted nor ending the run. Every settled day of that run is put back to pending, so a blanket 404
+  never settles history as holidays: the next ordinary run asks them again, and stops again while the 404s go on.
 
 A NO_SESSION day is only settled once the run vouches for it: when a later day in the same run has a held file, or
 when the run ends normally. Until then its 404s past the grace window stay pending, so a run that ends early in any
-way (a refusal, a breaker, Ctrl-C, an error, or a kill with no cleanup) leaves those days to be asked again.
+way (a refusal, a breaker, Ctrl-C, an error, or a kill with no cleanup) leaves those days to be asked again. A day
+whose big files fail for any reason but a 404 is not NO_SESSION at all: it stays pending until they answer.
 
 ``daily`` covers every session day from the earlier of ``today - lookback_days`` and the day after the last
 COMPLETE day in the manifest, through today.
@@ -286,7 +287,8 @@ def _run(
         processed.append(day)
         if progress is not None:
             progress(report)
-        if archive.day_status(day, today, as_settled=True) is DayStatus.NO_SESSION:
+        would_be = archive.day_status(day, today, as_settled=True)
+        if would_be is DayStatus.NO_SESSION:
             block = _no_session_block(archive, day, today, set(waiting))
             if len(block) > max_no_session_streak:
                 detail = f"404 in a run of {len(block)} no_session days: not settled, asked again on the next run"
@@ -301,7 +303,8 @@ def _run(
                 return stop(False, message, tripped=True)
             waiting.append(day)
             continue
-        archive.settle_deferred(day)  # not a holiday: its absent files are settled now
+        if would_be is not DayStatus.PENDING:  # an undecided day keeps its 404s pending: asked again, never capped
+            archive.settle_deferred(day)
         if any(state is DayState.FETCHED for state in archive.kind_states(day).values()):
             settle_waiting()
     settle_waiting()
@@ -309,21 +312,24 @@ def _run(
 
 
 def _no_session_block(archive: NseArchive, day: date, today: date, waiting: set[date]) -> list[date]:
-    """The contiguous session days around ``day`` that are no_session: settled in the manifest, or waiting."""
+    """The run of no_session session days around ``day``: settled in the manifest, or waiting.
 
-    def counts(other: date) -> bool:
-        return other in waiting or archive.day_status(other, today) is DayStatus.NO_SESSION
+    The run ends at a day with a held file or with nothing recorded. A day that was asked but holds no file and is not
+    no_session (transient or repeated failures) proves nothing either way: it is passed over without being counted.
+    """
 
-    block = [day]
-    other = _step(day, -1)
-    while counts(other):
-        block.insert(0, other)
-        other = _step(other, -1)
-    other = _step(day, 1)
-    while other <= today and counts(other):
-        block.append(other)
-        other = _step(other, 1)
-    return block
+    def run_from(direction: int) -> list[date]:
+        found: list[date] = []
+        other = _step(day, direction)
+        while other <= today:
+            if other in waiting or archive.day_status(other, today) is DayStatus.NO_SESSION:
+                found.append(other)
+            elif not archive.store.rows(other, other) or DayState.FETCHED in archive.kind_states(other).values():
+                break
+            other = _step(other, direction)
+        return found
+
+    return run_from(-1)[::-1] + [day] + run_from(1)
 
 
 def _step(day: date, direction: int) -> date:

@@ -881,6 +881,48 @@ def test_a_run_that_ends_normally_settles_its_holidays(rig: Rig):
     assert no_session_days(rig, JULY) == JULY[3:]
 
 
+# ---- a failing zip is not proof of a holiday --------------------------------------------------------------------
+
+
+def test_small_404s_beside_failing_zips_are_not_settled_even_when_a_later_day_is_held(rig: Rig):
+    serve_missing(rig, JULY[0])
+    serve_status(rig, JULY[0], 503, FileKind.CASH, FileKind.FNO)
+    rig.transport.serve_ok(JULY[1])
+
+    summary = backfill(rig.archive, JULY[0], JULY[1], today=TODAY)
+
+    assert summary.no_session == 0 and summary.pending == 1 and summary.complete == 1
+    assert rig.archive.day_status(JULY[0], TODAY) is DayStatus.PENDING
+    for kind in SMALL_KINDS:  # still pending, so never capped: asked again until the zips answer
+        assert rig.store.get(kind, FileFormat.PLAIN, JULY[0]).state is DayState.PENDING
+
+
+def test_a_real_holiday_settles_once_its_failing_zips_answer_404(rig: Rig):
+    serve_missing(rig, JULY[0])
+    serve_status(rig, JULY[0], 503, FileKind.CASH, FileKind.FNO)
+    backfill(rig.archive, JULY[0], JULY[0], today=TODAY)
+    assert rig.archive.day_status(JULY[0], TODAY) is DayStatus.PENDING
+    serve_missing(rig, JULY[0])
+    rig.transport.calls.clear()
+
+    summary = backfill(rig.archive, JULY[0], JULY[0], today=TODAY)
+
+    assert sorted(rig.transport.calls) == sorted(urls(JULY[0]))
+    assert summary.no_session == 1
+    assert rig.archive.day_status(JULY[0], TODAY) is DayStatus.NO_SESSION
+
+
+def test_an_undecided_day_in_the_middle_does_not_split_a_run_of_no_session_days(rig: Rig):
+    for day in JULY:
+        serve_missing(rig, day)
+    serve_status(rig, JULY[2], 503, FileKind.CASH, FileKind.FNO)  # holds no file: proves nothing either way
+
+    summary = backfill(rig.archive, JULY[0], JULY[-1], today=TODAY, max_no_session_streak=3)
+
+    assert summary.stopped_by_breaker and "no_session" in summary.message
+    assert no_session_days(rig, JULY) == []
+
+
 # ---- invariant B: the streak is counted in the manifest, across runs ---------------------------------------------
 
 

@@ -62,7 +62,8 @@ _FAR_FUTURE = datetime(9999, 12, 31, tzinfo=timezone.utc)
 
 class DayStatus(str, Enum):
     COMPLETE = "complete"  # every kind has a fetched file
-    NO_SESSION = "no_session"  # both small files absent past the grace window: a holiday, nothing was published
+    # both small files absent past the grace window and no file pending for any reason but a 404: a holiday
+    NO_SESSION = "no_session"
     PARTIAL = "partial"  # something fetched, something else absent or failed past the grace window
     FAILED = "failed"  # nothing fetched and a file keeps failing past the grace window: a gap, not a holiday
     PENDING = "pending"  # not decided yet: more fetching, or more time, is needed
@@ -336,9 +337,13 @@ class NseArchive:
         if not fetched and past_window:
             if any(s is DayState.FAILED for s in states.values()):
                 return DayStatus.FAILED
-            if all(states[k] is DayState.ABSENT for k in SMALL_KINDS):
+            if all(states[k] is DayState.ABSENT for k in SMALL_KINDS) and not self._has_transient(day):
                 return DayStatus.NO_SESSION
         return DayStatus.PENDING
+
+    def _has_transient(self, day: date) -> bool:
+        """True if any file of ``day`` is PENDING for a reason other than a 404: not proof that nothing was published."""
+        return any(r.state is DayState.PENDING and r.last_status != 404 for r in self._store.rows(day, day))
 
     def kind_states(self, day: date) -> dict[FileKind, DayState]:
         """One folded state per kind from the manifest (no network); the public face of ``_kind_states``."""

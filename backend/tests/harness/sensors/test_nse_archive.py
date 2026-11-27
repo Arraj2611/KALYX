@@ -511,10 +511,10 @@ LATE = date(2024, 7, 30)  # past the grace window for DAY
 EARLY = date(2024, 7, 16)  # inside it
 
 
-def mark_all(rig: Rig, state: DayState, kinds=None) -> None:
+def mark_all(rig: Rig, state: DayState, kinds=None, status: int | None = None) -> None:
     for kind in kinds or ALL_KINDS:
         for fmt in formats_for(kind, DAY):
-            rig.store.mark(kind, fmt, DAY, state)
+            rig.store.mark(kind, fmt, DAY, state, status=status)
 
 
 def test_all_kinds_failed_past_the_window_is_failed(rig: Rig):
@@ -530,11 +530,20 @@ def test_small_kinds_absent_with_cash_failed_past_the_window_is_failed_not_no_se
     assert rig.archive.day_status(DAY, EARLY) is DayStatus.PENDING
 
 
-def test_small_kinds_absent_with_cash_and_fno_absent_or_pending_is_still_no_session(rig: Rig):
+def test_small_kinds_absent_with_cash_absent_and_fno_pending_on_a_404_is_still_no_session(rig: Rig):
     mark_all(rig, DayState.ABSENT, SMALL_KINDS)
     mark_all(rig, DayState.ABSENT, [FileKind.CASH])
-    mark_all(rig, DayState.PENDING, [FileKind.FNO])
+    mark_all(rig, DayState.PENDING, [FileKind.FNO], status=404)
     assert rig.archive.day_status(DAY, LATE) is DayStatus.NO_SESSION
+
+
+@pytest.mark.parametrize("status", [503, 200, None], ids=["server-error", "unknown-ok", "no-response"])
+def test_a_file_pending_for_any_reason_but_a_404_keeps_the_day_from_being_a_holiday(status, rig: Rig):
+    # the small files can 404 while the archive fails to serve the big ones: that is not proof of a closed market
+    mark_all(rig, DayState.ABSENT, SMALL_KINDS)
+    mark_all(rig, DayState.ABSENT, [FileKind.CASH])
+    mark_all(rig, DayState.PENDING, [FileKind.FNO], status=status)
+    assert rig.archive.day_status(DAY, LATE) is DayStatus.PENDING
 
 
 def test_one_kind_fetched_and_one_failed_past_the_window_is_partial(rig: Rig):

@@ -174,9 +174,12 @@ capped.
 **Holidays and blanket 404s.** A day whose small files both 404 past the grace window is NO_SESSION, but a run
 settles it only once it vouches for it: when a later day in the same run has a held file, or when the run ends
 normally. A run that ends early for any reason (a refusal, a breaker, Ctrl-C, a storage error, even a kill) leaves
-those days pending, and the next run asks them again. If a day would make more than 4 session days in a row
-NO_SESSION, counted in the manifest across runs (days settled by earlier runs and the listed weekend sessions count),
-the run stops with exit 3, because a blanket 404 is likelier than a closure; none of that run of days stays settled.
+those days pending, and the next run asks them again. A day is not NO_SESSION while any of its files is failing for a
+reason other than a 404 (a server error, a timeout): it stays pending and is asked again, never capped. `daily` stops
+reaching such a day once a later day is COMPLETE and it is older than the lookback; `status` still lists it, and a
+`backfill` over that date asks it again. If a day would make more than 4 session days in a row NO_SESSION, counted in
+the manifest across runs (days settled by earlier runs and the listed weekend sessions count; an undecided day with
+nothing held is passed over), the run stops with exit 3, because a blanket 404 is likelier than a closure; none of that run of days stays settled.
 With nightly `daily` runs during a blanket 404, the first four aging days settle, the fifth stops the run and
 reopens them, and every later night stops again and settles nothing. For a genuine long closure,
 `--max-no-session-streak N` (on `backfill` and `daily`) raises the threshold; a later run that adds a day next to
@@ -221,7 +224,7 @@ seen.
 session day, `status` reports:
 
 - COMPLETE: every kind has a fetched file.
-- NO_SESSION: both small files are absent past the grace window (a holiday); nothing else was published.
+- NO_SESSION: both small files are absent past the grace window and no file is failing for another reason (a holiday).
 - PARTIAL: some kinds fetched, others absent or failed past the grace window.
 - FAILED: nothing fetched and a file keeps failing past the grace window (a gap, not a holiday).
 - PENDING: not decided yet; more fetching or more time is needed. Transient failures (5xx, timeouts) are never
