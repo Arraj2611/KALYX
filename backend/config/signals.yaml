@@ -1,0 +1,48 @@
+# Settings of the NIFTY options signal wing (design: docs/superpowers/specs/2026-11-27-nifty-signal-wing-design.md).
+#
+# Every setting must be here: a missing, unknown or out-of-range one stops the load. Changing any value changes the
+# settings version stamped on each decision record. The strategy values are starting points that are not yet proven.
+# Times are India time, written as quoted "HH:MM" (YAML reads a bare 14:45 as a number).
+
+# Market data
+cycle_seconds: 60          # one decision per cycle while the market is open
+strikes_each_side: 8       # strikes quoted each side of the index, calls and puts
+stale_seconds: 120         # a last trade older than this is not usable
+per_second: 8              # throttle: most requests in a second
+per_minute: 240            # throttle: most requests in a minute
+
+# Proposer
+range_end: "09:30"         # the opening range runs from 09:15 to this time
+sma_bars: 20               # average over 5-minute candles, carried over from earlier sessions
+
+# Signal prices
+entry_from: "09:30"        # no new signal before this
+entry_until: "14:45"       # no new signal after this
+valid_seconds: 180         # how long the buy limit stays good
+stop_pct: 0.35             # stop this fraction below the limit
+target_r: 2.0              # target = limit + target_r * (limit - stop)
+
+# Contract choice
+delta_low: 0.30
+delta_high: 0.55
+target_delta: 0.40
+max_spread_pct: 5.0        # in percent of the price
+min_open_interest: 1000
+min_volume: 100
+min_days_to_expiry: 1.0    # skips expiry day only
+
+# Risk
+max_signals_per_day: 3     # published signals
+max_premium: null          # rupees; the most one signal may lose, compared with the full premium. null = not set
+daily_loss_stop: null      # rupees. null = not set
+
+# Watching open signals
+watch_seconds: 3
+data_lost_seconds: 30
+warn_at: "15:00"           # warn that the time exit is near
+exit_at: "15:10"           # time exit
+close_at: "15:30"          # whatever is still open without a usable quote is closed as unscored
+heartbeat_minutes: 15      # "watching" message while anything is open
+
+# Baseline
+baseline_seed: 20261127    # fixes the random side of the baseline proposer, so a day can be replayed
