@@ -737,6 +737,7 @@ def test_run_prints_a_published_signal_in_full(tmp_path, capsys):
         "DRY RUN, do not trade",
         "SIGNAL 20261127-0936-01  published 09:36:30  valid until 09:39:30   evidence: UNPROVEN",
         "NIFTY 01-Dec 25800 CE   BUY 1 lot (65)   limit 140.55   stop 91.35   target 238.95",
+        "Symbol NIFTY26D0125800CE",
         "Full premium 9135.75 + costs   Loss at stop 3198.00 + costs   Exit by 15:10   Wrong if NIFTY < 25620",
         "Stopped.",
     ]
@@ -757,8 +758,9 @@ def test_run_prints_a_blocked_signal_and_says_not_to_buy(tmp_path, capsys):
         "SIGNAL 20261127-0941-01  blocked 09:41:30  valid until 09:44:30   evidence: UNPROVEN",
     ]
     assert lines[2].startswith("NIFTY 01-Dec 25600 PE   BUY 1 lot (65)   limit 140.55")
-    assert lines[3].endswith("Wrong if NIFTY > 25680")
-    assert lines[4:] == ["Blocked, do not buy: kill_switch", "Stopped."]
+    assert lines[3] == "Symbol NIFTY26D0125600PE"
+    assert lines[4].endswith("Wrong if NIFTY > 25680")
+    assert lines[5:] == ["Blocked, do not buy: kill_switch", "Stopped."]
 
 
 def test_identical_no_trade_lines_are_printed_once(tmp_path, capsys):

@@ -19,9 +19,10 @@ from app.markets.calendar import SESSIONS, MarketCalendar, load_holidays
 from app.signals.cycle import CycleDeps, Decision, run_cycle
 from app.signals.groww_data import GrowwData
 from app.signals.models import Clock, DataError, MarketData
+from app.signals.notify import india_time, signal_text
 from app.signals.settings import SignalSettings, load_settings
 from app.signals.snapshot import Snapshot, save_snapshot, take_snapshot, usable_contracts
-from app.signals.store import Signal, SignalStore
+from app.signals.store import SignalStore
 from harness.clock import system_clock
 from harness.store import EventStore, make_session_factory
 
@@ -135,13 +136,13 @@ def _record_once(deps: Deps) -> None:
     except Exception as error:
         # A DataError's text has the secrets removed; any other error's text could hold anything, so only its type.
         reason = _one_line(str(error)) if isinstance(error, DataError) else type(error).__name__
-        _say(f"{_india_time(deps.clock())}  cycle failed: {reason}")
+        _say(f"{india_time(deps.clock())}  cycle failed: {reason}")
 
 
 def _line(snap: Snapshot, settings: SignalSettings) -> str:
     index = "-" if snap.index_price is None else f"{snap.index_price:.2f}"
     usable = len(usable_contracts(snap, snap.taken_at, settings))
-    line = (f"{_india_time(snap.taken_at)}  index {index}  expiry {snap.expiry.isoformat()}  "
+    line = (f"{india_time(snap.taken_at)}  index {index}  expiry {snap.expiry.isoformat()}  "
             f"usable {usable} of {len(snap.quotes)}  errors {len(snap.errors)}")
     if snap.errors:  # why, without opening the database; these texts come from DataError, so hold no secret
         line += f": {_one_line(snap.errors[0])[:_SHOWN_ERROR_LENGTH]}"
@@ -164,7 +165,7 @@ def run(deps: Deps) -> int:
         try:
             printer.show(run_cycle(cycle))
         except Exception as error:  # run_cycle records its own failures; this is for whatever is left
-            _say(f"{_india_time(deps.clock())}  cycle failed: {type(error).__name__}")
+            _say(f"{india_time(deps.clock())}  cycle failed: {type(error).__name__}")
 
     return _each_cycle_while_open(
         deps, decide, run_again="start run again", nothing="nothing to decide", ended="the dry run has ended",
@@ -179,43 +180,15 @@ class _DecisionPrinter:
 
     def show(self, decision: Decision) -> None:
         if decision.signal is not None:
-            _say(_signal_text(decision.signal, decision.reason))
+            _say(signal_text(decision.signal, decision.reason))
             self._last_no_trade = None
         elif not decision.recorded or decision.reason != self._last_no_trade:
-            _say(f"{_india_time(decision.at)}  no trade: {decision.reason}")
+            _say(f"{india_time(decision.at)}  no trade: {decision.reason}")
             self._last_no_trade = decision.reason if decision.recorded else None
-
-
-def _signal_text(signal: Signal, reason: str) -> str:
-    """A published or blocked signal as the owner reads it. ``reason`` is the decision's: why it was blocked."""
-    kind = "CE" if signal.direction == "UP" else "PE"
-    wrong = "<" if signal.direction == "UP" else ">"
-    lines = ["DRY RUN, do not trade"] if signal.dry_run else []
-    lines += [
-        f"SIGNAL {signal.signal_id}  {signal.kind} {_india_time(signal.created_at)}  "
-        f"valid until {_india_time(signal.valid_until)}   evidence: {signal.evidence}",
-        f"NIFTY {signal.expiry:%d-%b} {_level(signal.strike)} {kind}   "
-        f"{signal.side} {signal.quantity // signal.lot_size} lot ({signal.quantity})   "
-        f"limit {signal.limit:.2f}   stop {signal.stop:.2f}   target {signal.target:.2f}",
-        f"Full premium {signal.premium_total:.2f} + costs   Loss at stop {signal.loss_at_stop:.2f} + costs   "
-        f"Exit by {signal.time_stop.astimezone(_IST):%H:%M}   Wrong if NIFTY {wrong} {_level(signal.invalidation)}",
-    ]
-    if signal.kind == "blocked":
-        lines.append(f"Blocked, do not buy: {reason}")
-    return "\n".join(lines)
-
-
-def _level(value: float) -> str:
-    """A strike or an index level: without decimals when it has none."""
-    return f"{value:.2f}".removesuffix(".00")
 
 
 def _one_line(text: str) -> str:
     return " ".join(text.split())
-
-
-def _india_time(moment: datetime) -> str:
-    return f"{moment.astimezone(_IST):%H:%M:%S}"
 
 
 def _say(text: str) -> None:
