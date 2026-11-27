@@ -154,6 +154,37 @@ def msg_limit_ended(sig: Signal) -> str:
     )
 
 
+def msg_limit_ended_after_exit(sig: Signal) -> str:
+    """The limit has ended after an exit alert was already sent. That alert said what to do with a position held,
+    so this one asks for no stop order and no sale: two instructions to sell could sell twice."""
+    return _about(
+        sig,
+        f"LIMIT ENDED {sig.signal_id}: {sig.symbol}",
+        f"Do not buy now. The limit of {sig.limit:.2f} was valid until {india_time(sig.valid_until)} IST.",
+        "If your buy order is still waiting at the broker, cancel it.",
+    )
+
+
+def msg_index_lost(sig: Signal) -> str:
+    """The index is missing or frozen while the option's own price still comes in."""
+    return _about(
+        sig,
+        f"INDEX DATA LOST {sig.signal_id}: {sig.symbol}",
+        "NIFTY index data is lost or stale: the INDEX LEVEL alert cannot be relied on.",
+        f"Watch NIFTY yourself: the signal is wrong if NIFTY {_wrong_side(sig)} {_level(sig.invalidation)}.",
+        "Stop and target are still watched from the option's own price.",
+    )
+
+
+def msg_index_back(sig: Signal) -> str:
+    return _about(
+        sig,
+        f"INDEX DATA BACK {sig.signal_id}: {sig.symbol}",
+        "NIFTY index data is back and the index level is watched again. Moves during the gap were not seen: "
+        "check NIFTY now.",
+    )
+
+
 def msg_target(
     sig: Signal, price: float, at: datetime, *, level: Optional[float] = None, system_fill: bool = False
 ) -> str:

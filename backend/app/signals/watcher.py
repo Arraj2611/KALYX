@@ -6,7 +6,9 @@ the price they reported paying, with their own stop and target. Alerts go only t
 on the owner's track once they reported taking it, else on the system's track; a report of skipping or closing ends
 them. Blocked and baseline signals are followed by the same rules without a word.
 
-A price is never invented: without a bid and the index there is no exit, and that time counts towards lost data.
+A price is never invented: without a bid there is no exit. Without a known index (missing, or frozen while options
+trade) the index level is not judged, but stop and target still are. Each outage of the option's price, and each
+of the index, is said when it starts and when it ends.
 Each change to a signal is written together with the alerts that tell of it, so neither is kept without the other.
 Alerts are sent by an ``AlertSender``; in the background it never holds up the watching. Only the watcher uses the
 market data client.
@@ -34,6 +36,7 @@ _RETRY_SECONDS = (5, 10, 20, 30)  # after the 1st, 2nd, 3rd and every later fail
 _PING_SECONDS = 60  # while alerts are not known to arrive and none is waiting
 _IDLE_SECONDS = 1.0  # the background sender looks for new alerts at least this often
 _LATE_SECONDS = 60  # an alert sent this long after it was made says so
+_NIFTY_TICK = Decimal("0.05")  # the price step of NIFTY options, when the instrument list cannot be had
 
 Mode = Literal["system", "owner", "silent"]
 
@@ -158,7 +161,7 @@ class _Market:
 
     now: datetime
     quotes: dict[str, Optional[Quote]]
-    index: Optional[float]
+    index: Optional[float]  # None when missing or frozen
 
 
 @dataclass(frozen=True)
@@ -184,8 +187,13 @@ class Watcher:
         self._settings = settings
         self._out = out
         self._sender = AlertSender(store, notifier, clock, out, background=background)
-        self._last_usable: dict[str, datetime] = {}  # signal id: when it last had a bid and the index
+        self._first_seen: dict[str, datetime] = {}  # signal id: when it was first quoted by this watcher
+        self._last_bid: dict[str, datetime] = {}  # signal id: when its option last had a bid
+        self._index_value: Optional[float] = None  # the last index seen, and when it last changed
+        self._index_changed_at: Optional[datetime] = None
+        self._index_good_at: Optional[datetime] = None  # when the index was last known to be live
         self._ticks: dict[str, Decimal] = {}  # symbol: price step, from the instrument list
+        self._lists_read: set[date] = set()  # the instrument list is asked for at most once a day
         self._no_tick_said: set[str] = set()
         self._last_heartbeat: Optional[datetime] = None
         self._announced = False
@@ -217,8 +225,10 @@ class Watcher:
         followed = self._followed(now)
         quoted = [f for f in followed if self._quoted(f, now)]
         market = self._look(quoted, now)
-        for gone in self._last_usable.keys() - {f.signal.signal_id for f in quoted}:
-            del self._last_usable[gone]
+        watched = {f.signal.signal_id for f in quoted}
+        for seen in (self._first_seen, self._last_bid):
+            for gone in seen.keys() - watched:
+                del seen[gone]
         after = [self._follow(f, market) for f in followed]
         self._heartbeat([f.signal for f in after if self._visible(f, now)], now)
         self.watching = any(self._quoted(f, now) for f in after)
@@ -272,7 +282,25 @@ class Watcher:
                 index = self._data.index_price()
             except DataError:
                 index = None
+            index = self._live_index(index, quotes, now)
         return _Market(now, quotes, index)
+
+    def _live_index(self, index: Optional[float], quotes: dict[str, Optional[Quote]], now: datetime) -> Optional[float]:
+        """The index, or ``None`` when it is missing or frozen. Frozen: unchanged for the lost-data time while an
+        option still traded that long after the index last moved. When options are quiet too, it is not frozen."""
+        if index is None:
+            return None
+        if index != self._index_value:
+            self._index_value, self._index_changed_at, self._index_good_at = index, now, now
+            return index
+        lost = timedelta(seconds=self._settings.data_lost_seconds)
+        traded = max((q.last_trade_time for q in quotes.values() if q is not None and q.last_trade_time is not None),
+                     default=None)
+        if now - self._index_changed_at >= lost and traded is not None and traded - self._index_changed_at >= lost:
+            self._index_good_at = self._index_changed_at
+            return None
+        self._index_good_at = now
+        return index
 
     # --- one signal -----------------------------------------------------------------------------------------------
 
@@ -280,7 +308,6 @@ class Watcher:
         made, track, now = f.signal, f.track, market.now
         quote = market.quotes.get(made.symbol)
         bid = None if quote is None else quote.bid
-        usable = bid is not None and market.index is not None
         sent = self._store.alert_kinds(made.signal_id, track) if track else set()
         alerts: list[Outgoing] = []
 
@@ -293,7 +320,7 @@ class Watcher:
         if system and made.state == "pending" and now <= made.valid_until:
             say("signal", notify.msg_signal(made), stale_after=made.valid_until)
         if self._quoted(f, now):
-            self._lost_data(made, usable, now, sent, say)
+            self._lost_data(made, bid, market, sent, say)
 
         # The system's own record.
         changed: dict = {}
@@ -308,11 +335,9 @@ class Watcher:
                     say("expired", notify.msg_expired(made))
             if changed:
                 made = self._save(made, changed, alerts)
-        if system and made.fill_price is not None and now > made.valid_until:
-            say("limit_ended", notify.msg_limit_ended(made))
         if made.state == "filled":
-            reason = self._exit_reason(made, made.stop, made.target, bid, market.index) if usable else None
-            if reason is None and usable and now >= made.time_stop:
+            reason = None if bid is None else self._exit_reason(made, made.stop, made.target, bid, market.index)
+            if reason is None and bid is not None and now >= made.time_stop:
                 reason = "time"
             if system:
                 self._time_and_exit_alerts(made, reason, bid, market, sent, say, level=None, system_fill=True)
@@ -323,21 +348,22 @@ class Watcher:
             else:
                 changed = {}
             made = self._save(made, changed, alerts)
+        if system and made.fill_price is not None and now > made.valid_until and "limit_ended" not in sent:
+            # After an exit alert, no word about a stop order: that alert already said what to do with a position.
+            build = notify.msg_limit_ended_after_exit if sent & _EXITS else notify.msg_limit_ended
+            say("limit_ended", build(made))
 
         # The owner's own trade.
         if self._owner_open(f, now):
-            self._follow_owner(f, made, bid, usable, market, sent, say)
+            self._follow_owner(f, made, bid, market, sent, say)
         self._save(made, {}, alerts)
         return replace(f, signal=made)
 
-    def _follow_owner(self, f, made, bid, usable, market, sent, say) -> None:
-        levels = self._owner_levels(made, f.paid)
-        if levels is None:
-            return
-        stop, target = levels
+    def _follow_owner(self, f, made, bid, market, sent, say) -> None:
+        stop, target = self._owner_levels(made, f.paid)
         if f.paid is not None:
             say("levels", notify.msg_owner_levels(made, f.paid, stop, target))
-        reason = self._exit_reason(made, stop, target, bid, market.index) if usable else None
+        reason = None if bid is None else self._exit_reason(made, stop, target, bid, market.index)
         self._time_and_exit_alerts(made, reason, bid, market, sent, say, level=(stop, target), system_fill=False)
 
     def _time_and_exit_alerts(self, made, reason, bid, market, sent, say, *, level, system_fill) -> None:
@@ -357,23 +383,37 @@ class Watcher:
             seen = None if bid is None else _seen(market, made)
             say("time_exit", notify.msg_time_exit(made, bid, seen, system_fill=system_fill))
 
-    def _lost_data(self, made: Signal, usable: bool, now: datetime, sent: set, say) -> None:
-        """Lost once nothing usable was seen for the set time, also when that time passed between two ticks;
-        back at the first usable quote after. Each is said once a signal and track."""
-        last = self._last_usable.setdefault(made.signal_id, now)
-        if (now - last).total_seconds() >= self._settings.data_lost_seconds and "data_lost" not in sent:
-            say("data_lost", notify.msg_data_lost(made))
-        if usable:
-            if "data_lost" in sent and "data_back" not in sent:
-                say("data_back", notify.msg_data_back(made))
-            self._last_usable[made.signal_id] = now
+    def _lost_data(self, made: Signal, bid: Optional[float], market: _Market, sent: set, say) -> None:
+        """Each outage is said when it starts and when it ends, as kinds numbered by outage. The option's price is
+        lost once it had no bid for the set time, also when that time passed between two ticks. The index is lost
+        likewise (missing or frozen); that is said only while the option's own price still comes in, since the
+        option's loss already says that no alert can be relied on."""
+        now, lost = market.now, timedelta(seconds=self._settings.data_lost_seconds)
+        first = self._first_seen.setdefault(made.signal_id, now)
+        option_lost = _outage(sent, "data_lost", "data_back")
+        if not option_lost and now - self._last_bid.setdefault(made.signal_id, now) >= lost:
+            option_lost = _number(sent, "data_lost") + 1
+            say(f"data_lost:{option_lost}", notify.msg_data_lost(made))
+        if bid is not None:
+            if option_lost:
+                say(f"data_back:{option_lost}", notify.msg_data_back(made))
+                option_lost = 0
+            self._last_bid[made.signal_id] = now
+
+        index_lost = _outage(sent, "index_lost", "index_back")
+        if market.index is not None:
+            if index_lost:
+                say(f"index_back:{index_lost}", notify.msg_index_back(made))
+            return
+        good = max(first, self._index_good_at or first)
+        if not index_lost and not option_lost and bid is not None and now - good >= lost:
+            say(f"index_lost:{_number(sent, 'index_lost') + 1}", notify.msg_index_lost(made))
 
     @staticmethod
-    def _exit_reason(made: Signal, stop: float, target: float, bid: float, index: float) -> Optional[str]:
-        """The first that holds: the index at or past the level that proves the signal wrong, the stop, the
-        target. Time is the caller's."""
-        wrong = index <= made.invalidation if made.direction == "UP" else index >= made.invalidation
-        if wrong:
+    def _exit_reason(made: Signal, stop: float, target: float, bid: float, index: Optional[float]) -> Optional[str]:
+        """The first that holds: the index at or past the level that proves the signal wrong (judged only when the
+        index is known), the stop, the target. Time is the caller's."""
+        if index is not None and (index <= made.invalidation if made.direction == "UP" else index >= made.invalidation):
             return "invalidated"
         if bid <= stop:
             return "stop"
@@ -381,31 +421,35 @@ class Watcher:
             return "target"
         return None
 
-    def _owner_levels(self, made: Signal, paid: Optional[float]) -> Optional[tuple[float, float]]:
+    def _owner_levels(self, made: Signal, paid: Optional[float]) -> tuple[float, float]:
         """Stop the set fraction below the price paid, down to the tick; target the set multiple of that risk
         above it. Without a price, the signal's own."""
         if paid is None:
             return made.stop, made.target
         tick = self._tick(made)
-        if tick is None:
-            return None
         price = Decimal(str(paid))
         stop = _to_tick(price * (1 - Decimal(str(self._settings.stop_pct))), tick, ROUND_FLOOR)
         target = _to_tick(price + Decimal(str(self._settings.target_r)) * (price - stop), tick, ROUND_HALF_UP)
         return float(stop), float(target)
 
-    def _tick(self, made: Signal) -> Optional[Decimal]:
-        if made.symbol not in self._ticks:
+    def _tick(self, made: Signal) -> Decimal:
+        """From the instrument list, asked for at most once a day: a list that cannot be had must not be fetched
+        again on every tick. Without it, the NIFTY option tick."""
+        day = _day(made.created_at)
+        if made.symbol not in self._ticks and day not in self._lists_read:
+            self._lists_read.add(day)
             try:
-                for contract in self._data.contracts(_day(made.created_at)):
+                for contract in self._data.contracts(day):
                     self._ticks.setdefault(contract.symbol, Decimal(str(contract.tick)))
             except DataError:
                 pass
         tick = self._ticks.get(made.symbol)
-        if tick is None and made.signal_id not in self._no_tick_said:
-            self._no_tick_said.add(made.signal_id)
-            self._say(f"{notify.india_time(self._clock())}  {made.signal_id}: no price step for {made.symbol} "
-                      "in the instrument list yet; your levels wait for it")
+        if tick is None:
+            if made.signal_id not in self._no_tick_said:
+                self._no_tick_said.add(made.signal_id)
+                self._say(f"{notify.india_time(self._clock())}  {made.signal_id}: no price step for {made.symbol} "
+                          f"in the instrument list; your levels use {_NIFTY_TICK}")
+            return _NIFTY_TICK
         return tick
 
     def _save(self, made: Signal, changed: dict, alerts: list[Outgoing]) -> Signal:
@@ -465,6 +509,17 @@ class Watcher:
             self._out(text)
         except Exception:
             pass
+
+
+def _number(sent: set, kind: str) -> int:
+    """How many outages of this kind were said."""
+    return sum(1 for said in sent if said.startswith(f"{kind}:"))
+
+
+def _outage(sent: set, lost: str, back: str) -> int:
+    """The number of the outage under way, or 0."""
+    started = _number(sent, lost)
+    return started if started > _number(sent, back) else 0
 
 
 def _day(moment: datetime) -> date:

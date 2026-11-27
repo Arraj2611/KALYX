@@ -145,6 +145,35 @@ def test_limit_ended_after_a_system_fill_says_not_to_buy_now_and_that_alerts_fol
     ]
 
 
+def test_limit_ended_after_an_exit_alert_asks_for_no_stop_order_and_no_sale():
+    text = notify.msg_limit_ended_after_exit(signal())
+
+    assert text.splitlines() == [
+        "LIMIT ENDED 20261127-0936-01: NIFTY26D0125800CE",
+        "Do not buy now. The limit of 140.55 was valid until 09:39:30 IST.",
+        "If your buy order is still waiting at the broker, cancel it.",
+    ]
+    assert "stop order" not in text and "sell" not in text.lower()
+
+
+def test_index_lost_says_the_index_alert_cannot_be_relied_on_and_stop_and_target_are_still_watched():
+    assert notify.msg_index_lost(signal()).splitlines() == [
+        "INDEX DATA LOST 20261127-0936-01: NIFTY26D0125800CE",
+        "NIFTY index data is lost or stale: the INDEX LEVEL alert cannot be relied on.",
+        "Watch NIFTY yourself: the signal is wrong if NIFTY < 25610.",
+        "Stop and target are still watched from the option's own price.",
+    ]
+    assert "NIFTY > 25680" in notify.msg_index_lost(signal(**PUT))
+
+
+def test_index_back_names_the_signal_and_asks_to_check_nifty():
+    assert notify.msg_index_back(signal()).splitlines() == [
+        "INDEX DATA BACK 20261127-0936-01: NIFTY26D0125800CE",
+        "NIFTY index data is back and the index level is watched again. Moves during the gap were not seen: "
+        "check NIFTY now.",
+    ]
+
+
 def test_target_alert_in_full():
     assert notify.msg_target(signal(), 239.4, SEEN).splitlines() == [
         "TARGET reached 20261127-0936-01: NIFTY26D0125800CE",
@@ -299,6 +328,7 @@ def test_owner_levels_of_a_dry_run_signal_ask_for_no_stop_order():
 def every_message(made: Signal) -> list[str]:
     return [
         notify.msg_signal(made), notify.msg_expired(made), notify.msg_limit_ended(made),
+        notify.msg_limit_ended_after_exit(made), notify.msg_index_lost(made), notify.msg_index_back(made),
         notify.msg_target(made, 240.0, SEEN),
         notify.msg_stop(made, 90.0, SEEN), notify.msg_invalidated(made, 25600.0, SEEN), notify.msg_time_warning(made),
         notify.msg_time_exit(made), notify.msg_data_lost(made), notify.msg_data_back(made),

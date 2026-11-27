@@ -54,9 +54,11 @@ def put(signal_id: str = "20261127-0936-02", **changed) -> Signal:
     return signal(signal_id, **values)
 
 
-def quote(symbol: str, at: datetime, bid=140.45, ask=140.55) -> Quote:
+def quote(symbol: str, at: datetime, bid=140.45, ask=140.55, traded: datetime = None) -> Quote:
+    """Last traded a second before ``at`` unless ``traded`` says when."""
     return Quote(symbol=symbol, last_price=140.5, bid=bid, ask=ask, bid_qty=650.0, ask_qty=325.0,
-                 open_interest=50_000.0, volume=9_000.0, last_trade_time=at - timedelta(seconds=1), received_at=at)
+                 open_interest=50_000.0, volume=9_000.0,
+                 last_trade_time=at - timedelta(seconds=1) if traded is None else traded, received_at=at)
 
 
 class FakeNotifier:
@@ -95,6 +97,14 @@ class CountingData(FakeData):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self.asked: list[str] = []
+        self.list_asked = 0
+        self.list_fails = False
+
+    def contracts(self, day):
+        self.list_asked += 1
+        if self.list_fails:
+            raise DataError("instrument list: timeout")
+        return super().contracts(day)
 
     def quote(self, symbol):
         self.asked.append(symbol)
@@ -123,6 +133,8 @@ class Watch:
                 self.store.add_alert(made.signal_id, "system", "limit_ended", made.valid_until, True)
         self.notifier = notifier or FakeNotifier()
         self.notifier.clock = self.clock
+        self.index_moves = True  # by 0.05 at each move, as a live index does; a frozen one is a fault
+        self.traded = None  # when every option last traded; None: just before each move
         self.printed: list[str] = []
         self.watcher = self.make(background)
 
@@ -135,11 +147,14 @@ class Watch:
         self.clock.set(moment)
         for name, answer in list(self.data.quotes.items()):
             if isinstance(answer, Quote):
-                self.data.quotes[name] = quote(name, moment, answer.bid, answer.ask)
+                self.data.quotes[name] = quote(name, moment, answer.bid, answer.ask, self.traded)
         if prices:
-            self.data.quotes[symbol] = quote(symbol, moment, **{"bid": 140.45, "ask": 140.55, **prices})
+            self.data.quotes[symbol] = quote(symbol, moment, **{"bid": 140.45, "ask": 140.55, **prices},
+                                             traded=self.traded)
         if index != "same":
             self.data.index = index
+        elif self.index_moves and self.data.index is not None:
+            self.data.index = round(self.data.index + (0.05 if round(self.data.index * 20) % 2 == 0 else -0.05), 2)
 
     def tick(self, moment: datetime = None, **market) -> None:
         if moment is not None or market:
@@ -167,8 +182,9 @@ class Watch:
 
 def _head(text: str) -> str:
     first = text.splitlines()[0]
-    for head in ("SIGNAL", "EXPIRED", "LIMIT ENDED", "TARGET", "STOP", "INDEX LEVEL", "TIME WARNING", "TIME EXIT",
-                 "DATA LOST", "DATA BACK", "YOUR LEVELS", "Watching", "Watcher restarted"):
+    for head in ("SIGNAL", "EXPIRED", "LIMIT ENDED", "TARGET", "STOP", "INDEX LEVEL", "INDEX DATA LOST",
+                 "INDEX DATA BACK", "TIME WARNING", "TIME EXIT", "DATA LOST", "DATA BACK", "YOUR LEVELS", "Watching",
+                 "Watcher restarted"):
         if first.startswith(head):
             return head
     return first
@@ -256,6 +272,19 @@ def test_the_limit_ended_notice_goes_also_after_a_quick_exit(tmp_path):
     watch.tick(VALID_UNTIL + timedelta(seconds=1))
 
     assert watch.heads() == ["SIGNAL", "STOP", "LIMIT ENDED"]
+    # After an exit alert it asks for no stop order and no sale: that could sell twice.
+    notice = watch.notifier.sent[-1]
+    assert "cancel it" in notice and "stop order" not in notice and "sell" not in notice.lower()
+
+
+def test_an_exit_in_the_tick_the_limit_ends_gets_the_short_notice(tmp_path):
+    watch = Watch(tmp_path, signal())
+    watch.tick()
+    watch.walk(VALID_UNTIL)
+
+    watch.tick(VALID_UNTIL + timedelta(seconds=1), bid=90.0)
+
+    assert watch.heads()[-2:] == ["STOP", "LIMIT ENDED"] and "stop order" not in watch.notifier.sent[-1]
 
 
 @pytest.mark.parametrize("action, price", [("took", 140.6), ("skipped", None)])
@@ -317,12 +346,72 @@ def test_a_bid_of_none_never_triggers_a_stop(tmp_path):
     assert watch.signal().state == "filled" and "STOP" not in watch.heads()
 
 
-def test_a_missing_index_never_triggers_an_exit(tmp_path):
+def test_without_the_index_the_stop_still_works(tmp_path):
     watch = Watch(tmp_path, filled(), at=AFTER)
 
     watch.tick(AFTER + timedelta(seconds=3), bid=50.0, index=None)
 
-    assert watch.signal().state == "filled" and watch.heads() == []
+    made = watch.signal()
+    assert (made.state, made.exit_reason, made.exit_price) == ("exited", "stop", 50.0)
+    assert watch.heads() == ["STOP"]
+
+
+def test_without_the_index_the_target_still_works_and_the_index_level_is_not_judged(tmp_path):
+    watch = Watch(tmp_path, filled(), at=AFTER)
+
+    watch.tick(AFTER + timedelta(seconds=3), bid=239.0, index=None)
+
+    assert watch.signal().exit_reason == "target" and watch.heads() == ["TARGET"]
+
+
+def test_index_lost_for_30_seconds_is_said_once_an_episode_and_its_return_too(tmp_path):
+    watch = Watch(tmp_path, filled(), at=AFTER)
+    watch.tick()
+
+    watch.walk(AFTER + timedelta(seconds=45), step=3, index=None)
+    assert watch.heads() == ["INDEX DATA LOST"] and watch.signal().state == "filled"
+    assert "cannot be relied on" in watch.notifier.sent[0]
+    watch.tick(AFTER + timedelta(seconds=48), index=25690.0)
+    watch.walk(AFTER + timedelta(seconds=60), step=3)
+    watch.walk(AFTER + timedelta(seconds=100), step=3, index=None)
+    watch.walk(AFTER + timedelta(seconds=110), step=3, index=25700.0)
+
+    assert watch.heads() == ["INDEX DATA LOST", "INDEX DATA BACK", "INDEX DATA LOST", "INDEX DATA BACK"]
+
+
+def test_when_the_option_data_is_lost_too_only_data_lost_is_said(tmp_path):
+    watch = Watch(tmp_path, filled(), at=AFTER)
+    watch.tick()
+
+    watch.walk(AFTER + timedelta(seconds=45), step=3, index=None, bid=None)
+
+    assert watch.heads() == ["DATA LOST"]
+
+
+def test_a_frozen_index_while_options_trade_counts_as_lost(tmp_path):
+    watch = Watch(tmp_path, filled(), at=AFTER)
+    watch.index_moves = False
+    watch.tick()
+
+    watch.walk(AFTER + timedelta(seconds=27), step=3)
+    assert watch.heads() == []
+    watch.walk(AFTER + timedelta(seconds=45), step=3)
+    assert watch.heads() == ["INDEX DATA LOST"]
+
+    watch.index_moves = True
+    watch.walk(AFTER + timedelta(seconds=51), step=3)
+    assert watch.heads() == ["INDEX DATA LOST", "INDEX DATA BACK"]
+
+
+def test_a_still_index_while_options_do_not_trade_either_is_not_lost(tmp_path):
+    watch = Watch(tmp_path, filled(), at=AFTER)
+    watch.index_moves = False
+    watch.traded = AFTER - timedelta(seconds=5)
+    watch.tick()
+
+    watch.walk(AFTER + timedelta(minutes=3), step=3)
+
+    assert watch.heads() == []
 
 
 def test_at_the_exit_time_without_a_bid_the_owner_is_told_and_no_price_is_invented(tmp_path):
@@ -402,6 +491,30 @@ def test_no_usable_quote_for_30_seconds_reports_data_lost_once_then_back_once(tm
     watch.tick(AFTER + timedelta(seconds=66), bid=140.0)
 
     assert watch.heads() == ["DATA LOST", "DATA BACK"]
+
+
+def test_every_outage_is_said_on_its_own(tmp_path):
+    watch = Watch(tmp_path, filled(), at=AFTER)
+    watch.tick()
+
+    watch.walk(AFTER + timedelta(seconds=33), step=3, bid=None)
+    watch.walk(AFTER + timedelta(seconds=39), step=3, bid=140.0)
+    watch.walk(AFTER + timedelta(seconds=75), step=3, bid=None)
+    watch.walk(AFTER + timedelta(seconds=81), step=3, bid=140.0)
+
+    assert watch.heads() == ["DATA LOST", "DATA BACK", "DATA LOST", "DATA BACK"]
+
+
+def test_every_outage_is_said_on_the_owners_track_too(tmp_path):
+    watch = Watch(tmp_path, signal(state="expired"), at=AFTER)
+    watch.store.add_report("20261127-0936-01", "took", 141.0, AFTER)
+    watch.tick()
+
+    for start in (0, 40):
+        watch.walk(AFTER + timedelta(seconds=start + 33), step=3, bid=None)
+        watch.walk(AFTER + timedelta(seconds=start + 39), step=3, bid=140.0)
+
+    assert watch.heads() == ["YOUR LEVELS", "DATA LOST", "DATA BACK", "DATA LOST", "DATA BACK"]
 
 
 def test_a_quote_that_raises_counts_as_lost(tmp_path):
@@ -570,6 +683,28 @@ def test_the_owners_stop_is_rounded_down_to_the_tick(tmp_path):
 
     # 141.30 x 0.65 = 91.845, down to 91.80; target 141.30 + 2 x 49.50 = 240.30
     assert "stop 91.80   target 240.30" in watch.notifier.sent[0]
+
+
+def test_without_the_instrument_list_the_owners_levels_use_the_nifty_tick_and_time_alerts_still_go(tmp_path):
+    watch = Watch(tmp_path, signal(state="expired"), at=ist(14, 59))
+    watch.data.list_fails = True
+    watch.store.add_report("20261127-0936-01", "took", 141.30, ist(14, 59))
+
+    watch.tick()
+    watch.walk(ist(15, 10), step=20)
+
+    assert watch.heads() == ["YOUR LEVELS", "TIME WARNING", "TIME EXIT"]
+    assert "stop 91.80   target 240.30" in watch.notifier.sent[0]  # on the 0.05 tick
+    assert watch.data.list_asked == 1  # tried once, not on every tick
+
+
+def test_the_instrument_list_is_read_once_for_the_owners_levels(tmp_path):
+    watch = Watch(tmp_path, filled(), at=AFTER)
+    watch.store.add_report("20261127-0936-01", "took", 150.0, AFTER)
+
+    watch.walk(AFTER + timedelta(minutes=2), step=3)
+
+    assert watch.data.list_asked == 1
 
 
 def test_the_owners_trade_is_followed_when_the_system_never_filled(tmp_path):
