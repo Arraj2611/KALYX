@@ -12,6 +12,9 @@ of the index, is said when it starts and when it ends.
 Each change to a signal is written together with the alerts that tell of it, so neither is kept without the other.
 Alerts are sent by an ``AlertSender``; in the background it never holds up the watching. Only the watcher uses the
 market data client.
+
+A watcher belongs to one mode, dry run or hand trading. It follows, tells of and sends only what is that mode's. The
+one exception: whatever an earlier day left open is closed, silently when it is the other mode's.
 """
 
 from __future__ import annotations
@@ -45,7 +48,7 @@ Mode = Literal["system", "owner", "silent"]
 
 
 class AlertSender:
-    """Sends the alerts waiting in the store, oldest first, and records each attempt.
+    """Sends the alerts of its mode waiting in the store, oldest first, and records each attempt.
 
     A failure stops the round, so no alert overtakes an earlier one, and the next round waits longer each time.
     While no delivery is known to have arrived and nothing waits, it pings. ``alerts_ok`` is the result of the last
@@ -53,7 +56,8 @@ class AlertSender:
     """
 
     def __init__(self, store: SignalStore, notifier, clock: Clock, out: Callable[[str], None], *,
-                 background: bool) -> None:
+                 dry_run: bool, background: bool) -> None:
+        self._dry_run = dry_run
         self._store = store
         self._notifier = notifier
         self._clock = clock
@@ -99,7 +103,7 @@ class AlertSender:
         return [
             f"Not delivered: {alert.kind} {alert.signal_id or '-'} ({alert.track}), made at "
             f"{notify.india_time(alert.at)} IST"
-            for alert in self._store.undelivered_alerts()
+            for alert in self._store.undelivered_alerts(self._dry_run)
         ]
 
     def _loop(self) -> None:
@@ -111,7 +115,7 @@ class AlertSender:
 
     def _round(self, now_or_never: bool) -> None:
         now = self._clock()
-        waiting = self._store.undelivered_alerts()
+        waiting = self._store.undelivered_alerts(self._dry_run)
         if not waiting:
             if self._ok is not True and now >= self._next_ping:
                 self._ok = bool(self._notifier.ping())
@@ -180,13 +184,14 @@ class Watcher:
     whether the last tick found anything to quote."""
 
     def __init__(self, data: MarketData, store: SignalStore, notifier, clock: Clock, settings: SignalSettings, *,
-                 background: bool = False, out: Callable[[str], None] = print) -> None:
+                 dry_run: bool, background: bool = False, out: Callable[[str], None] = print) -> None:
+        self._dry_run = dry_run
         self._data = data
         self._store = store
         self._clock = clock
         self._settings = settings
         self._out = out
-        self._sender = AlertSender(store, notifier, clock, out, background=background)
+        self._sender = AlertSender(store, notifier, clock, out, dry_run=dry_run, background=background)
         self._first_seen: dict[str, datetime] = {}  # signal id: when it was first quoted by this watcher
         self._last_bid: dict[str, datetime] = {}  # signal id: when its option last had a bid
         self._index_value: Optional[float] = None  # the last index seen, and when it last changed
@@ -215,7 +220,9 @@ class Watcher:
         now = self._clock()
         self._close_earlier_days(now)
         visible = [f.signal for f in self._followed(now) if self._visible(f, now)]
-        self._store.queue_alerts([Outgoing("", "all", "restarted", notify.msg_restarted(visible), now, once=False)])
+        self._store.queue_alerts(
+            [self._outgoing("", "all", "restarted", notify.msg_restarted(visible), now, once=False)]
+        )
         self._last_heartbeat = now
         self._sender.wake()
 
@@ -237,11 +244,11 @@ class Watcher:
     # --- what is followed -----------------------------------------------------------------------------------------
 
     def _followed(self, now: datetime) -> list[_Followed]:
-        """Every open signal, and every published one of today: a closed one may still owe its limit notice, and
-        the owner may hold one the system never filled."""
+        """Every open signal of this mode, and every published one of today: a closed one may still owe its limit
+        notice, and the owner may hold one the system never filled."""
         today = _day(now)
-        found = {s.signal_id: s for s in self._store.open_signals()}
-        for made in self._store.signals_on(today, "published"):
+        found = {s.signal_id: s for s in self._store.open_signals(self._dry_run)}
+        for made in self._store.signals_on(today, "published", self._dry_run):
             found.setdefault(made.signal_id, made)
         return [self._mode(made) for made in sorted(found.values(), key=lambda s: (s.created_at, s.signal_id))]
 
@@ -314,7 +321,7 @@ class Watcher:
         def say(kind: str, text: str, stale_after: Optional[datetime] = None) -> None:
             if track and kind not in sent:
                 sent.add(kind)
-                alerts.append(Outgoing(made.signal_id, track, kind, text, now, stale_after))
+                alerts.append(self._outgoing(made.signal_id, track, kind, text, now, stale_after))
 
         system = f.mode == "system"
         if system and made.state == "pending" and now <= made.valid_until:
@@ -452,6 +459,10 @@ class Watcher:
             return _NIFTY_TICK
         return tick
 
+    def _outgoing(self, signal_id: str, track: str, kind: str, text: str, now: datetime,
+                  stale_after: Optional[datetime] = None, once: bool = True) -> Outgoing:
+        return Outgoing(signal_id, track, kind, text, now, self._dry_run, stale_after, once)
+
     def _save(self, made: Signal, changed: dict, alerts: list[Outgoing]) -> Signal:
         """Write the change and the alerts queued so far in one transaction."""
         if changed:
@@ -466,24 +477,23 @@ class Watcher:
 
     def _close_earlier_days(self, now: datetime) -> None:
         """A signal still open from an earlier day can no longer be followed: unfilled, it expired; filled, it is
-        unscored for the gap. The owner of a published one is told once."""
+        unscored for the gap. Both modes' are closed; the owner is told once of a published one of this mode."""
         today = _day(now)
         for made in self._store.open_signals():
             if _day(made.created_at) >= today:
                 continue
-            f = self._mode(made)
-            track = f.track
+            track = self._mode(made).track if made.dry_run == self._dry_run else None
             sent = self._store.alert_kinds(made.signal_id, track) if track else set()
             alerts = []
             if made.state == "pending":
                 changed = dict(state="expired")
                 if track and "expired" not in sent:
-                    alerts.append(Outgoing(made.signal_id, track, "expired", notify.msg_expired(made), now))
+                    alerts.append(self._outgoing(made.signal_id, track, "expired", notify.msg_expired(made), now))
             else:
                 changed = dict(state="unscored", exit_reason="data_gap")
                 if track and not sent & _EXITS:
                     text = notify.msg_time_exit(made, system_fill=track == "system")
-                    alerts.append(Outgoing(made.signal_id, track, "time_exit", text, now))
+                    alerts.append(self._outgoing(made.signal_id, track, "time_exit", text, now))
             self._store.update_signal(made.signal_id, alerts=alerts, **changed)
 
     def _heartbeat(self, visible: list[Signal], now: datetime) -> None:
@@ -495,9 +505,9 @@ class Watcher:
             return
         every = timedelta(minutes=self._settings.heartbeat_minutes)
         if now - self._last_heartbeat >= every:
-            self._store.queue_alerts([
-                Outgoing("", "all", "watching", notify.msg_watching(visible), now, stale_after=now + every, once=False)
-            ])
+            self._store.queue_alerts([self._outgoing(
+                "", "all", "watching", notify.msg_watching(visible), now, stale_after=now + every, once=False
+            )])
             self._last_heartbeat = now
 
     def _at(self, made: Signal, moment: time) -> datetime:

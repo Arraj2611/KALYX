@@ -42,7 +42,8 @@ _TEST_MESSAGE = "KALYX signal wing: test message. Alerts reach this chat."
 
 class Notifier:
     """Prints every message and sends it to Telegram; a dry run only prints. ``healthy`` is false while the last
-    message did not arrive, and from the start when a live run has no Telegram."""
+    message did not arrive, and from the start when a live run has no Telegram. Two threads may send at once: each
+    is answered for its own message."""
 
     def __init__(
         self, service: Optional[TelegramAlertService], out: Callable[[str], None] = print, *, dry_run: bool
@@ -60,10 +61,11 @@ class Notifier:
             return True
         self._print(text)
         problem = self._deliver(text)
-        self.healthy = problem is None
-        if problem is not None:
+        delivered = problem is None  # the answer is this message's own: ``healthy`` is shared between threads
+        self.healthy = delivered
+        if not delivered:
             self._print(f"!!! ALERT NOT DELIVERED to your phone: {problem}. Read it here on the console. !!!")
-        return self.healthy
+        return delivered
 
     def ping(self) -> bool:
         """Send a test message; whether it arrived."""

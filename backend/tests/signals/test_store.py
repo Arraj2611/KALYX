@@ -240,6 +240,43 @@ def test_a_skipped_signal_is_no_position(tmp_path):
     assert not store.owner_position_open()
 
 
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_the_counts_can_be_asked_for_one_mode(tmp_path, dry_run):
+    store = at(tmp_path)
+    store.add_signal(signal(dry_run=dry_run))
+    store.add_report("20261127-1035-01", "took", 140.2, NOW)
+    day = date(2026, 11, 27)
+
+    for mode, found in ((dry_run, 1), (not dry_run, 0), (None, 1)):
+        assert len(store.open_signals(mode)) == found
+        assert len(store.signals_on(day, "published", mode)) == found
+        assert store.published_today(day, mode) == found
+        assert len(store.proposed_sides(day, mode)) == found
+        assert len(store.open_positions(mode)) == found
+        assert store.owner_position_open(mode) is bool(found)
+
+
+@pytest.mark.parametrize("dry_run", [True, False, None])
+def test_a_position_on_a_signal_that_is_not_stored_blocks_every_mode(tmp_path, dry_run):
+    store = at(tmp_path)
+    store.add_report("20261126-1035-01", "took", 140.2, NOW)
+
+    assert store.owner_position_open(dry_run)
+
+
+def test_waiting_alerts_can_be_asked_for_one_mode_and_old_ones_are_a_dry_runs(tmp_path):
+    import sqlite3
+
+    store = at(tmp_path)
+    store.queue_alerts([outgoing("stop", dry_run=False), outgoing("target", dry_run=True), outgoing("expired")])
+    with sqlite3.connect(tmp_path / "signals.db") as old:  # queued before the mode was kept
+        old.execute("UPDATE alert SET dry_run = NULL WHERE kind = 'expired'")
+
+    assert [a.kind for a in store.undelivered_alerts(False)] == ["stop"]
+    assert [a.kind for a in store.undelivered_alerts(True)] == ["target", "expired"]
+    assert len(store.undelivered_alerts()) == 3
+
+
 def test_an_alert_is_sent_only_once_it_was_delivered(tmp_path):
     store = at(tmp_path)
     key = ("20261127-1035-01", "system", "target")
@@ -287,7 +324,7 @@ def test_an_older_file_without_the_new_columns_is_brought_up_to_date(tmp_path):
 
     assert store.signal("20261127-1035-01") == signal()
     assert store.signal("20261127-1035-02").paired_with == "20261127-1035-01"
-    store.queue_alerts([Outgoing("20261127-1035-01", "system", "stop", "text", NOW)])
+    store.queue_alerts([Outgoing("20261127-1035-01", "system", "stop", "text", NOW, dry_run=False)])
     assert [a.text for a in store.undelivered_alerts()] == ["text"]
 
 
@@ -304,7 +341,7 @@ def test_the_database_lets_another_process_write_while_it_is_open(tmp_path):
 
 
 def outgoing(kind: str = "stop", signal_id: str = "20261127-1035-01", track: str = "system", **changed) -> Outgoing:
-    values = dict(signal_id=signal_id, track=track, kind=kind, text=f"{kind} text", at=NOW)
+    values = dict(signal_id=signal_id, track=track, kind=kind, text=f"{kind} text", at=NOW, dry_run=True)
     values.update(changed)
     return Outgoing(**values)
 

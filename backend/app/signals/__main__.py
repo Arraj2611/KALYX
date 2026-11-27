@@ -1,4 +1,7 @@
-"""Commands of the signal wing, run from ``backend/``: ``python -m app.signals record`` or ``run``.
+"""Commands of the signal wing, run from ``backend/``: ``python -m app.signals <command>``. See ``README.md``.
+
+``run`` and ``record`` work through the market day and hold a lock, one at a time. The owner's other commands only
+read, report and set the kill flag, and may be used while a ``run`` works. Exit codes: 0 done, 2 refused or failed.
 
 Nothing here places an order. ``app.config`` (which reads ``backend/.env``) is imported only when the real
 dependencies are built.
@@ -15,11 +18,15 @@ from pathlib import Path
 from typing import Callable, Mapping, Optional, Sequence
 from zoneinfo import ZoneInfo
 
+from app.alerts.factory import build_alert_service
+from app.alerts.telegram import TelegramAlertService
 from app.markets.calendar import SESSIONS, MarketCalendar, load_holidays
-from app.signals.cycle import CycleDeps, Decision, run_cycle
+from app.signals.cycle import CycleDeps, Decision, kill_is_on, run_cycle
 from app.signals.groww_data import GrowwData
+from app.signals.lock import DRY_RUN_RUN, HAND_TRADING_RUN, RECORD, LockHeld, lock_holder, run_lock
 from app.signals.models import Clock, DataError, MarketData
-from app.signals.notify import Notifier, india_time, signal_text
+from app.signals.notify import DRY_RUN, Notifier, india_time, msg_kill_on, signal_text
+from app.signals.owner import Refused, after_report, position_reminders, record_report, status_lines
 from app.signals.settings import SignalSettings, load_settings
 from app.signals.snapshot import Snapshot, save_snapshot, take_snapshot, usable_contracts
 from app.signals.store import SignalStore
@@ -33,11 +40,23 @@ HOLIDAYS_PATH = _BACKEND / "config" / "market_holidays.yaml"
 DATA_DIR = _BACKEND / "data" / "signals"  # git-ignored: the instrument cache and the databases
 STORE_PATH = DATA_DIR / "signals.db"  # decisions and signals
 KILL_FLAG_PATH = DATA_DIR / "kill.flag"  # while it is there, every new signal is blocked
+LOCK_PATH = DATA_DIR / "run.lock"  # held by run and record
 
 _IST = ZoneInfo("Asia/Kolkata")
 _LONGEST_WAIT_SECONDS = 60.0  # before the open the clock is looked at this often, so a computer that slept recovers
 _SHOWN_ERROR_LENGTH = 200  # of the first error, on a snapshot's line
 _FLUSH_SECONDS = 10.0  # on the way out, the longest wait for alerts still being sent
+_TELEGRAM_SETTINGS = "set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in backend/.env and run from backend/"
+_DRY_RUN_BANNER = (
+    f"=== {DRY_RUN} ===",
+    "Signals and alerts are only printed here. Nothing is sent to your phone.",
+)
+_HAND_TRADING_BANNER = (
+    "=== HAND TRADING: real money, you place every order ===",
+    "After you buy, place your own stop order with the broker at the signal's stop price. This system never places "
+    "an order, and its alerts can be late or missed: your stop order is the protection.",
+    "Signals are UNPROVEN. You can lose money. This is not financial advice.",
+)
 
 
 class SetupError(RuntimeError):
@@ -57,6 +76,8 @@ class Deps:
     sleep: Callable[[float], None]
     store: SignalStore
     kill_flag: Path
+    run_lock: Path
+    alerts: Optional[TelegramAlertService] = None  # None unless both Telegram settings are there
     alerts_in_background: bool = True  # tests send them on the calling thread, so the output keeps its order
 
 
@@ -79,6 +100,8 @@ def build_deps() -> Deps:
         sleep=time.sleep,
         store=SignalStore(STORE_PATH),
         kill_flag=KILL_FLAG_PATH,
+        run_lock=LOCK_PATH,
+        alerts=build_alert_service(app_settings),
     )
 
 
@@ -129,10 +152,10 @@ def _each_cycle_while_open(
 
 def record(deps: Deps) -> int:
     """Take and save one snapshot a cycle while the market is open; wait for the open, stop after the close."""
-    return _each_cycle_while_open(
+    return _alone(deps, RECORD, lambda: _each_cycle_while_open(
         deps, lambda: _record_once(deps),
         run_again="run record again", nothing="nothing to record", ended="recording has ended",
-    )
+    ))
 
 
 def _record_once(deps: Deps) -> None:
@@ -160,22 +183,46 @@ def _line(snap: Snapshot, settings: SignalSettings) -> str:
 # --- run ----------------------------------------------------------------------------------------------------------
 
 
-def run(deps: Deps) -> int:
-    """The dry run: decide once a cycle while the market is open, record it and print it, and between cycles watch
-    what is open every few seconds. Its alerts are printed and never sent, and every one says not to trade.
+def run(deps: Deps, *, hand_trading: bool = False) -> int:
+    """Decide once a cycle while the market is open, record it and print it, and between cycles watch what is open
+    every few seconds. Without ``hand_trading`` it is a dry run: alerts are printed and never sent, and every one
+    says not to trade. With it, alerts go to the phone for the owner to trade by hand; it starts only when both
+    Telegram settings are there and a test message arrives, and each signal is published only after another one has.
 
     The watcher starts by closing what an earlier day left open and saying what it watches; after the close it
     closes what is left. Whatever goes wrong in it is said in one line and watching goes on. On the way out, alerts
     still being sent are given a short wait, and those not delivered are named.
     """
+    if hand_trading and deps.alerts is None:
+        _say(f"Cannot start hand trading: {_TELEGRAM_SETTINGS}.")
+        return 2
+    doing = HAND_TRADING_RUN if hand_trading else DRY_RUN_RUN
+    return _alone(deps, doing, lambda: _run_alone(deps, hand_trading))
+
+
+def _run_alone(deps: Deps, hand_trading: bool) -> int:
+    """``run`` once it holds the lock."""
+    dry_run = not hand_trading
+    notifier = Notifier(None if dry_run else deps.alerts, out=_PrintsSignalsOnce(), dry_run=dry_run)
+    if hand_trading and not notifier.ping():
+        _say("Cannot start hand trading: the start-up test message did not reach Telegram. Check both Telegram "
+             "settings and your connection, then try: python -m app.signals test-alert")
+        _say("Nothing is watching: if you hold a position, check your stop order at the broker.")
+        return 2
+    for line in _HAND_TRADING_BANNER if hand_trading else _DRY_RUN_BANNER:
+        _say(line)
+    if kill_is_on(deps.kill_flag):
+        _say("Kill switch is on: no new signal will be published until: python -m app.signals resume")
+    if hand_trading:
+        _remind_of_positions(deps)
     cycle = CycleDeps(
         data=deps.data, events=deps.events, store=deps.store, calendar=MarketCalendar(dict(deps.holidays)),
-        clock=deps.clock, settings=deps.settings, kill_flag=deps.kill_flag, alerts_ok=lambda: True, dry_run=True,
+        clock=deps.clock, settings=deps.settings, kill_flag=deps.kill_flag, alerts_ok=notifier.ping, dry_run=dry_run,
     )
     printer = _DecisionPrinter()
     watcher = Watcher(
-        deps.data, deps.store, Notifier(None, out=_say, dry_run=True), deps.clock, deps.settings,
-        background=deps.alerts_in_background, out=_say,
+        deps.data, deps.store, notifier, deps.clock, deps.settings,
+        dry_run=dry_run, background=deps.alerts_in_background, out=_say,
     )
 
     def watch(step: Callable[[], None]) -> None:
@@ -205,7 +252,8 @@ def run(deps: Deps) -> int:
     try:
         watch(watcher.announce_restart)
         code = _each_cycle_while_open(
-            deps, decide, run_again="start run again", nothing="nothing to decide", ended="the dry run has ended",
+            deps, decide, run_again="start run again", nothing="nothing to decide",
+            ended=f"the {'dry run' if dry_run else 'hand-trading run'} has ended",
             between=watch_until,
         )
         watch(watcher.tick)  # after the close what is still open is closed as unscored
@@ -213,6 +261,30 @@ def run(deps: Deps) -> int:
     finally:
         for line in watcher.close(_FLUSH_SECONDS):
             _say(line)
+        if hand_trading:
+            _remind_of_positions(deps)
+            _say("Nothing is watching now. If you hold a position, check your stop order at the broker.")
+
+
+def _remind_of_positions(deps: Deps) -> None:
+    try:
+        for line in position_reminders(deps.store, deps.clock(), dry_run=False):
+            _say(line)
+    except Exception as error:  # only a reminder: it must not stop the run, nor hide why it is ending
+        _say(f"Open positions could not be read: {type(error).__name__}")
+
+
+def _alone(deps: Deps, doing: str, work: Callable[[], int]) -> int:
+    """``work`` while holding the lock; refused when another process holds it."""
+    try:
+        with run_lock(deps.run_lock, doing):
+            return work()
+    except LockHeld as held:
+        who = held.holder
+        named = "unknown PID" if who.pid is None else f"PID {who.pid}: {who.doing}"
+        _say(f"Cannot start: another process holds the lock ({named}); only one run or record at a time. If that "
+             f"process is no longer running (its window was closed), delete {deps.run_lock} and start again.")
+        return 2
 
 
 class _DecisionPrinter:
@@ -232,6 +304,23 @@ class _DecisionPrinter:
             self._last_no_trade = decision.reason if decision.recorded else None
 
 
+class _PrintsSignalsOnce:
+    """Where the notifier prints. A live notifier prints a message at every attempt to send it; a signal is shown in
+    full only the first time, so that one signal is not read as two."""
+
+    def __init__(self) -> None:
+        self._shown: set[str] = set()  # the first lines of the signals shown
+
+    def __call__(self, text: str) -> None:
+        first = text.split("\n", 1)[0]
+        if first.startswith("SIGNAL "):
+            if first in self._shown:
+                _say(f"SIGNAL {first.split()[1]}: trying your phone again (shown above).")
+                return
+            self._shown.add(first)
+        _say(text)
+
+
 def _one_line(text: str) -> str:
     return " ".join(text.split())
 
@@ -240,12 +329,92 @@ def _say(text: str) -> None:
     print(text, flush=True)  # at once, also when the output goes to a file
 
 
-# --- commands -----------------------------------------------------------------------------------------------------
+# --- the owner's commands -----------------------------------------------------------------------------------------
+# None of these takes the lock: they are used while a run works.
 
-_COMMANDS: dict[str, tuple[Callable[[Deps], int], str]] = {
-    "record": (record, "save a snapshot of the NIFTY option market every cycle while it is open"),
-    "run": (run, "dry run: decide every cycle while the market is open, record and print it, and watch what is "
-                 "open; do not trade it"),
+
+def send_test_alert(deps: Deps) -> int:
+    if deps.alerts is None:
+        _say(f"No test message sent: {_TELEGRAM_SETTINGS}.")
+        return 2
+    if not Notifier(deps.alerts, out=_say, dry_run=False).ping():
+        return 2
+    _say("The test message was delivered. Check that it is on your phone.")
+    return 0
+
+
+def status(deps: Deps) -> int:
+    holder = lock_holder(deps.run_lock)
+    for line in status_lines(deps.store, deps.kill_flag, holder, deps.alerts is not None, deps.clock()):
+        _say(line)
+    return 0
+
+
+def stop(deps: Deps) -> int:
+    """Make the kill flag, then tell the phone. The stop stands whether or not the message arrives."""
+    try:
+        deps.kill_flag.parent.mkdir(parents=True, exist_ok=True)
+        deps.kill_flag.touch()
+    except OSError as error:
+        _say(f"NOT stopped: the kill flag {deps.kill_flag} could not be made ({type(error).__name__}). "
+             "Close the run window to stop signals.")
+        return 2
+    if deps.alerts is None:
+        _say(msg_kill_on())
+        _say(f"This was not sent to your phone: {_TELEGRAM_SETTINGS}.")
+    else:
+        Notifier(deps.alerts, out=_say, dry_run=False).send(msg_kill_on())
+    return 0
+
+
+def resume(deps: Deps) -> int:
+    was_on = kill_is_on(deps.kill_flag)
+    try:
+        deps.kill_flag.unlink(missing_ok=True)
+    except OSError:
+        pass  # looked at below
+    if kill_is_on(deps.kill_flag):
+        _say(f"The kill switch is still on: {deps.kill_flag} could not be removed.")
+        return 2
+    _say("Kill switch is off: new signals may be published." if was_on else "The kill switch was not on.")
+    return 0
+
+
+def report(deps: Deps, action: str, signal_id: str, price: Optional[str]) -> int:
+    """Record what the owner did, or refuse and change nothing. The watcher alone sends what follows from it."""
+    now = deps.clock()
+    try:
+        recorded = record_report(deps.store, signal_id.strip(), action, price, now)
+    except Refused as refused:
+        _say(f"Refused: {refused}. Nothing was changed.")
+        for line in refused.advice:
+            _say(line)
+        return 2
+    for line in after_report(recorded, lock_holder(deps.run_lock), now, deps.settings):
+        _say(line)
+    return 0
+
+
+# --- the command line ---------------------------------------------------------------------------------------------
+
+_Command = Callable[[Deps, argparse.Namespace], int]
+
+_COMMANDS: dict[str, tuple[_Command, str, tuple[str, ...]]] = {  # name: what runs it, its help, what it takes
+    "record": (lambda deps, given: record(deps),
+               "save a snapshot of the NIFTY option market every cycle while it is open", ()),
+    "run": (lambda deps, given: run(deps, hand_trading=given.hand_trading),
+            "dry run (do not trade) unless --hand-trading: decide every cycle while the market is open and watch "
+            "what is open", ()),
+    "test-alert": (lambda deps, given: send_test_alert(deps), "send one test message to your phone", ()),
+    "status": (lambda deps, given: status(deps), "what is running, and today's decisions and signals", ()),
+    "took": (lambda deps, given: report(deps, "took", given.id, given.price),
+             "report that you bought a signal, and at what price", ("id", "price")),
+    "skipped": (lambda deps, given: report(deps, "skipped", given.id, None),
+                "report that you did not trade a signal", ("id",)),
+    "closed": (lambda deps, given: report(deps, "closed", given.id, given.price),
+               "report that you sold what you took, and at what price", ("id", "price")),
+    "stop": (lambda deps, given: stop(deps), "turn the kill switch on: no new signal is published", ()),
+    "resume": (lambda deps, given: resume(deps), "turn the kill switch off", ()),
 }
 
 
@@ -253,8 +422,14 @@ def main(argv: Optional[Sequence[str]] = None, *, deps_factory: Callable[[], Dep
     parser = argparse.ArgumentParser(prog="python -m app.signals",
                                      description="NIFTY option signal wing. It never places an order.")
     commands = parser.add_subparsers(dest="command", required=True)
-    for name, (_, text) in _COMMANDS.items():
-        commands.add_parser(name, help=text, description=text)
+    for name, (_, text, takes) in _COMMANDS.items():
+        # allow_abbrev off: hand trading starts only when its flag is typed in full
+        command = commands.add_parser(name, help=text, description=text, allow_abbrev=False)
+        for argument in takes:
+            command.add_argument(argument, metavar=argument.upper())
+        if name == "run":
+            command.add_argument("--hand-trading", action="store_true",
+                                 help="send alerts to your phone so that you can trade them by hand, with real money")
     arguments = parser.parse_args(argv)
     try:
         try:
@@ -265,7 +440,13 @@ def main(argv: Optional[Sequence[str]] = None, *, deps_factory: Callable[[], Dep
         except Exception as error:  # its text could quote a setting, so only its type is shown
             _say(f"Cannot start: {type(error).__name__}. Run from backend/ and check backend/.env and config/.")
             return 2
-        return _COMMANDS[arguments.command][0](deps)
+        try:
+            return _COMMANDS[arguments.command][0](deps, arguments)
+        except Exception as error:  # likewise only its type
+            _say(f"{arguments.command} failed: {type(error).__name__}.")
+            if arguments.command == "run":
+                _say("Nothing is watching: if you hold a position, check your stop order at the broker.")
+            return 2
     except KeyboardInterrupt:
         _say("Stopped.")
         return 130

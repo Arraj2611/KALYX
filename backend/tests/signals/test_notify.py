@@ -456,6 +456,22 @@ def test_a_console_that_fails_does_not_stop_the_sending():
     assert Notifier(None, out=broken, dry_run=True).send("three") is True
 
 
+@pytest.mark.parametrize("first, second", [(False, True), (True, False)])
+def test_each_send_answers_for_its_own_message_when_another_thread_sends_meanwhile(first, second):
+    # The alert sender's thread and the test message before a signal share one notifier.
+    others = []
+
+    def out(text):
+        wanted = "ALERT NOT DELIVERED" if not first else "one"
+        if wanted in text and not others:
+            others.append(None)
+            others[0] = alerts.send("two")  # comes in while "one" is being sent
+    service = FakeService(*((first, second) if not first else (second, first)))
+    alerts = Notifier(service, out=out, dry_run=False)
+
+    assert (alerts.send("one"), others) == (first, [second])
+
+
 def test_the_console_is_the_default_output(capsys):
     Notifier(None, dry_run=True).send("hello")
 

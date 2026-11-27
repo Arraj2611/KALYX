@@ -474,7 +474,8 @@ class Run:
     def deps(self) -> command.Deps:
         return command.Deps(settings=SETTINGS, data=self.data, events=self.events, holidays=self.holidays,
                             holidays_path=self.holidays_path, clock=self.clock, sleep=self.sleep,
-                            store=self.signals, kill_flag=self.kill_flag)
+                            store=self.signals, kill_flag=self.kill_flag,
+                            run_lock=self.kill_flag.with_name("run.lock"))
 
     def record(self) -> int:
         return command.main(["record"], deps_factory=self.deps)

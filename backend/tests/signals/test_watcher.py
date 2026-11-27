@@ -118,8 +118,10 @@ class CountingData(FakeData):
 class Watch:
     """A watcher on a fake market, with the store in ``tmp_path``."""
 
-    def __init__(self, tmp_path: Path, *signals: Signal, at: datetime = MADE, notifier=None, background=False):
+    def __init__(self, tmp_path: Path, *signals: Signal, at: datetime = MADE, notifier=None, background=False,
+                 dry_run=False):
         self.path = tmp_path
+        self.dry_run = dry_run
         self.clock = ControlledClock(at)
         self.data = CountingData(
             contracts=[Contract(CALL, "CE", 25800.0, EXPIRY, 65, 0.05), Contract(PUT, "PE", 25600.0, EXPIRY, 65, 0.05)],
@@ -139,8 +141,8 @@ class Watch:
         self.watcher = self.make(background)
 
     def make(self, background=False) -> Watcher:
-        return Watcher(self.data, self.store, self.notifier, self.clock, SETTINGS, background=background,
-                       out=self.printed.append)
+        return Watcher(self.data, self.store, self.notifier, self.clock, SETTINGS, dry_run=self.dry_run,
+                       background=background, out=self.printed.append)
 
     def at(self, moment: datetime, symbol: str = CALL, index="same", **prices) -> None:
         """Move to ``moment``, where ``symbol`` is quoted with ``prices`` (bid, ask), seen at that moment."""
@@ -188,6 +190,11 @@ def _head(text: str) -> str:
         if first.startswith(head):
             return head
     return first
+
+
+def marked_heads(watch) -> list[str]:
+    """``heads``, looking past the dry-run line."""
+    return [_head(text.removeprefix("DRY RUN, do not trade\n")) for text in watch.notifier.sent]
 
 
 def filled(signal_id: str = "20261127-0936-01", **changed) -> Signal:
@@ -826,11 +833,81 @@ def test_baseline_and_blocked_signals_are_tracked_silently(tmp_path):
 
 
 def test_a_dry_run_signal_is_watched_and_its_alerts_are_marked(tmp_path):
-    watch = Watch(tmp_path, filled(dry_run=True), at=AFTER)
+    watch = Watch(tmp_path, filled(dry_run=True), at=AFTER, dry_run=True)
 
     watch.tick(AFTER + timedelta(seconds=3), bid=80.0)
 
     assert watch.notifier.sent[0].startswith("DRY RUN, do not trade\nSTOP reached")
+
+
+# --- one mode does not touch the other ----------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_the_other_modes_signals_of_today_are_neither_watched_nor_told_of(tmp_path, dry_run):
+    mine = filled(dry_run=dry_run)
+    other = filled("20261127-0936-02", dry_run=not dry_run)
+    expired = signal("20261127-0936-03", state="expired", dry_run=not dry_run)
+    watch = Watch(tmp_path, mine, other, expired, at=AFTER, dry_run=dry_run)
+    watch.store.add_report("20261127-0936-03", "took", 141.0, AFTER)
+
+    watch.watcher.announce_restart()
+    watch.tick(AFTER + timedelta(seconds=3), bid=80.0)
+    watch.walk(AFTER + timedelta(minutes=16), step=20, bid=120.0)
+
+    assert marked_heads(watch)[:2] == ["Watcher restarted", "STOP"]
+    assert not any("20261127-0936-02" in text or "20261127-0936-03" in text for text in watch.notifier.sent)
+    assert watch.signal("20261127-0936-02") == other  # left exactly as it was
+    assert not watch.watcher.watching
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_only_the_other_modes_signals_open_means_nothing_to_watch(tmp_path, dry_run):
+    watch = Watch(tmp_path, filled(dry_run=not dry_run), at=AFTER, dry_run=dry_run)
+
+    watch.watcher.announce_restart()
+    watch.tick(AFTER + timedelta(seconds=3), bid=80.0)
+
+    assert [text.splitlines()[-1] for text in watch.notifier.sent] == ["Watcher restarted. Nothing is open."]
+    assert not watch.watcher.watching and watch.data.asked == []
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_the_other_modes_earlier_days_are_closed_without_a_word(tmp_path, dry_run):
+    yesterday = dict(created_at=ist(10, 0, day=26), valid_until=ist(10, 3, day=26), time_stop=ist(15, 10, day=26))
+    pending = signal("20261126-1000-01", dry_run=not dry_run, **yesterday)
+    held = filled("20261126-1000-02", dry_run=not dry_run, **yesterday)
+    watch = Watch(tmp_path, pending, held, at=ist(9, 0), dry_run=dry_run)
+
+    watch.watcher.announce_restart()
+    watch.tick(ist(9, 0, 3))
+
+    assert watch.signal("20261126-1000-01").state == "expired"
+    assert watch.signal("20261126-1000-02").state == "unscored"
+    assert watch.heads() == ["Watcher restarted"] and watch.store.undelivered_alerts() == []
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_the_other_modes_waiting_alerts_are_neither_sent_nor_marked_sent(tmp_path, dry_run):
+    first = Watch(tmp_path, filled(dry_run=not dry_run), at=AFTER, dry_run=not dry_run,
+                  notifier=FakeNotifier(answer=lambda: False))
+    first.watcher.announce_restart()
+    first.tick(AFTER + timedelta(seconds=3), bid=80.0)
+    waiting = first.store.undelivered_alerts()
+    assert len(waiting) == 2
+
+    again = Watch(tmp_path, at=AFTER + timedelta(minutes=1), dry_run=dry_run)
+    again.watcher.announce_restart()
+    again.tick(AFTER + timedelta(minutes=1, seconds=3))
+    left = again.watcher.close(1.0)
+
+    assert len(again.notifier.sent) == 1 and left == []
+    assert [a.id for a in again.store.undelivered_alerts()] == [a.id for a in waiting]
+
+    back = Watch(tmp_path, at=AFTER + timedelta(minutes=2), dry_run=not dry_run)
+    back.watcher.tick()
+
+    assert marked_heads(back)[:2] == ["Watcher restarted", "STOP"] and back.store.undelivered_alerts() == []
 
 
 def test_reports_written_by_another_store_on_the_same_file_are_read_each_tick(tmp_path):

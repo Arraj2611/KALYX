@@ -444,6 +444,85 @@ def test_after_a_restart_the_other_side_may_be_proposed_with_a_new_id(tmp_path):
     assert decision.signal.direction == "DOWN" and decision.signal.signal_id == "20261127-0941-03"
 
 
+# --- one mode does not touch the other ----------------------------------------------------------------------------
+
+
+def records_that_would_block(wing, dry_run: bool) -> None:
+    """Of one mode: an open signal, three published today with a heavy loss, a side proposed, a position held."""
+    wing.store.add_signal(stored_signal("20261127-0931-01", state="pending", direction="UP", dry_run=dry_run))
+    for number in (2, 3):
+        wing.store.add_signal(closed(number, 10_000.0, 1.0, dry_run=dry_run))
+    wing.store.add_report("20261127-0931-02", "took", 100.0, ist(9, 32))
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_records_of_the_other_mode_never_block_or_limit(tmp_path, dry_run):
+    wing = Wing(tmp_path, dry_run=dry_run, settings=replace(SETTINGS, daily_loss_stop=20_000.0))
+    records_that_would_block(wing, not dry_run)
+
+    assert wing.cycle().status == "published"
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+@pytest.mark.parametrize("earlier, reason", [
+    ({"state": "filled"}, "signal_open"),
+    ({"state": "exited", "fill_price": 10_000.0, "exit_price": 1.0}, "daily_loss_stop"),
+])
+def test_records_of_the_same_mode_do_block(tmp_path, dry_run, earlier, reason):
+    wing = Wing(tmp_path, dry_run=dry_run, settings=replace(SETTINGS, daily_loss_stop=20_000.0))
+    wing.store.add_signal(stored_signal("20261127-0931-01", dry_run=dry_run, **earlier))
+
+    assert wing.cycle().reason == reason
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_a_side_proposed_in_the_same_mode_is_not_proposed_again(tmp_path, dry_run):
+    wing = Wing(tmp_path, dry_run=dry_run)
+    wing.store.add_signal(stored_signal("20261127-0931-01", direction="UP", dry_run=dry_run))
+
+    assert wing.cycle().reason == "already_proposed"
+
+
+# --- the alert channel in hand trading ----------------------------------------------------------------------------
+
+
+def test_the_alert_channel_is_asked_only_for_a_signal_that_would_be_published(tmp_path):
+    wing = Wing(tmp_path, dry_run=False)
+    asked = []
+    wing.alerts_ok = lambda: asked.append(len(wing.signals())) or True
+    wing.kill_flag.write_text("")
+    assert wing.cycle().reason == "kill_switch" and asked == []
+
+    wing.kill_flag.unlink()
+    wing.move(ist(9, 41, 30), closes=(UP, DOWN), index_price=25600.0)
+    assert wing.cycle().status == "published"
+    assert asked == [2]  # once, before the new signal was stored
+
+
+@pytest.mark.parametrize("meanwhile, reason", [
+    (lambda wing: wing.kill_flag.write_text(""), "kill_switch"),
+    (lambda wing: wing.store.add_signal(stored_signal("20261127-0931-01", state="filled", dry_run=False)),
+     "signal_open"),
+])
+def test_what_changes_while_the_alert_channel_is_asked_still_blocks(tmp_path, meanwhile, reason):
+    wing = Wing(tmp_path, dry_run=False)  # a test message can take half a minute
+    wing.alerts_ok = lambda: meanwhile(wing) is None or True
+
+    decision = wing.cycle()
+
+    assert (decision.status, decision.reason) == ("blocked", reason)
+
+
+def test_an_alert_check_that_raises_publishes_nothing(tmp_path):
+    wing = Wing(tmp_path, dry_run=False)
+    wing.alerts_ok = raising(RuntimeError(SECRET))
+
+    decision = wing.cycle()
+
+    assert (decision.status, decision.reason) == ("no_trade", "cycle_failed: RuntimeError")
+    assert wing.signals() == []
+
+
 # --- the day's loss -----------------------------------------------------------------------------------------------
 
 
@@ -460,7 +539,7 @@ def closed(number: int, fill: float, exit_: float, **changed) -> Signal:
 
 def test_no_closed_signal_means_no_loss(tmp_path):
     store = with_signals(tmp_path, stored_signal("20261127-0931-01", state="filled", fill_price=100.0),
-                         stored_signal("20261127-0931-02", state="unscored", fill_price=100.0),
+                         stored_signal("20261127-0931-02", state="pending"),
                          stored_signal("20261127-0931-03", state="expired"))
 
     assert loss_today(store, TODAY) == 0.0
@@ -503,6 +582,43 @@ def test_a_trade_the_owner_closed_counts_though_the_system_never_filled(tmp_path
     store.add_report("20261127-0931-01", "closed", 95.0, ist(9, 50))
 
     assert loss_today(store, TODAY) == 325.0
+
+
+def test_a_filled_signal_that_ended_unscored_counts_its_full_premium(tmp_path):
+    store = with_signals(
+        tmp_path, stored_signal("20261127-0931-01", state="unscored", fill_price=100.0),
+        closed(2, 100.0, 110.0),  # 650 won
+        stored_signal("20261127-0931-03", state="unscored", fill_price=100.0, kind="blocked"),
+        stored_signal("20261127-0931-04", state="unscored", fill_price=100.0, kind="baseline"),
+    )
+
+    assert loss_today(store, TODAY) == 5850.0  # the premium of 6500, less the win
+
+
+def test_the_owners_prices_settle_an_unscored_signal(tmp_path):
+    store = with_signals(tmp_path, stored_signal("20261127-0931-01", state="unscored", fill_price=100.0))
+    store.add_report("20261127-0931-01", "took", 100.0, ist(9, 32))
+    assert loss_today(store, TODAY) == 6500.0  # taken and not reported closed: still the full premium
+
+    store.add_report("20261127-0931-01", "closed", 90.0, ist(9, 50))
+    assert loss_today(store, TODAY) == 650.0
+
+
+@pytest.mark.parametrize("state, prices", [
+    ("exited", {"fill_price": 100.0, "exit_price": 1.0}),
+    ("unscored", {"fill_price": 100.0}),
+])
+def test_a_signal_the_owner_skipped_counts_nothing(tmp_path, state, prices):
+    store = with_signals(tmp_path, stored_signal("20261127-0931-01", state=state, **prices))
+    store.add_report("20261127-0931-01", "skipped", None, ist(9, 32))
+
+    assert loss_today(store, TODAY) == 0.0
+
+
+def test_the_loss_can_be_asked_for_one_mode(tmp_path):
+    store = with_signals(tmp_path, closed(1, 100.0, 90.0), closed(2, 100.0, 80.0, dry_run=False))
+
+    assert (loss_today(store, TODAY, True), loss_today(store, TODAY, False)) == (650.0, 1300.0)
 
 
 def test_the_loss_is_exact_to_the_paisa(tmp_path):
@@ -716,7 +832,8 @@ class Dry:
         return command.Deps(
             settings=self.wing.settings, data=self.wing.data, events=self.wing.events, holidays=self.holidays,
             holidays_path=self.wing.path / "market_holidays.yaml", clock=self.clock, sleep=self.sleep,
-            store=self.wing.store, kill_flag=self.wing.kill_flag, alerts_in_background=self.background)
+            store=self.wing.store, kill_flag=self.wing.kill_flag, run_lock=self.wing.path / "run.lock",
+            alerts_in_background=self.background)
 
     def run(self) -> int:
         return command.main(["run"], deps_factory=self.deps)
@@ -726,7 +843,12 @@ def quiet(now):
     return market(now, closes=(QUIET,))
 
 
-RESTARTED = ["DRY RUN, do not trade", "Watcher restarted. Nothing is open."]
+RESTARTED = [  # how every dry run begins
+    "=== DRY RUN, do not trade ===",
+    "Signals and alerts are only printed here. Nothing is sent to your phone.",
+    "DRY RUN, do not trade",
+    "Watcher restarted. Nothing is open.",
+]
 
 
 def interrupt(seconds):
@@ -758,7 +880,9 @@ def test_run_prints_a_blocked_signal_and_says_not_to_buy(tmp_path, capsys):
 
     assert dry.run() == 130
 
-    lines = capsys.readouterr().out.splitlines()[len(RESTARTED):]
+    lines = capsys.readouterr().out.splitlines()
+    assert "Kill switch is on: no new signal will be published until: python -m app.signals resume" in lines
+    lines = lines[lines.index(RESTARTED[-1]) + 1:]
     assert lines[:2] == [
         "DRY RUN, do not trade",
         "SIGNAL 20261127-0941-01  blocked 09:41:30 IST  valid until 09:44:30 IST   evidence: UNPROVEN",

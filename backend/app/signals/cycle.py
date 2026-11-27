@@ -37,8 +37,9 @@ class CycleDeps:
     clock: Clock
     settings: SignalSettings
     kill_flag: Path
-    alerts_ok: Callable[[], bool]  # not asked in a dry run, which sends no alert
-    dry_run: bool
+    # Asked right before a signal is published, and only then; never in a dry run, which sends no alert.
+    alerts_ok: Callable[[], bool]
+    dry_run: bool  # only records of this mode block or limit a signal
 
 
 @dataclass(frozen=True)
@@ -97,15 +98,21 @@ def kill_is_on(path: Path) -> bool:
     return True
 
 
-def loss_today(store: SignalStore, day: date) -> float:
-    """Rupees lost on the published signals made and closed that day: a positive number, wins taken off, never
-    below 0, to the paisa. A signal's prices are the owner's when both entry and exit were reported, else the
-    system's; one with neither pair is not closed."""
+def loss_today(store: SignalStore, day: date, dry_run: Optional[bool] = None) -> float:
+    """Rupees lost on the published signals made that day: a positive number, wins taken off, never below 0, to the
+    paisa. One the owner reported skipping counts nothing. Otherwise a signal's prices are the owner's when both
+    entry and exit were reported. Without those, one that ended unscored counts its full premium, since its exit is
+    unknown; any other counts the system's prices, and with no pair of them it is not closed."""
     lost = Decimal(0)
-    for signal in store.signals_on(day, "published"):
+    for signal in store.signals_on(day, "published", dry_run):
         reported = {report.action: report.price for report in store.reports(signal.signal_id)}  # the last of each
+        if "skipped" in reported:
+            continue
         entry, exit_ = reported.get("took"), reported.get("closed")
         if entry is None or exit_ is None:
+            if signal.state == "unscored":
+                lost += Decimal(str(signal.premium_total))
+                continue
             entry, exit_ = signal.fill_price, signal.exit_price
         if entry is not None and exit_ is not None:
             lost += (Decimal(str(entry)) - Decimal(str(exit_))) * signal.quantity
@@ -127,14 +134,14 @@ def _decide(deps: CycleDeps, seen: _Seen) -> _Outcome:
         return _no_trade("stale_candles")
 
     day = now.astimezone(_IST).date()
-    proposal = propose(snap.candles, now, deps.store.proposed_sides(day), settings)
+    proposal = propose(snap.candles, now, deps.store.proposed_sides(day, deps.dry_run), settings)
     if isinstance(proposal, str):
         return _no_trade(proposal)
     draft = build(snap, proposal, now, settings)
     if isinstance(draft, str):
         return _no_trade(draft)
 
-    blocked = block_reason(draft, _risk_state(deps, day), settings)
+    blocked = _block_reason(deps, draft, day)
     status: Status = "blocked" if blocked else "published"
     reason = blocked or proposal.reason
     drafts: list[tuple[SignalKind, Draft]] = [(status, draft)]
@@ -148,14 +155,29 @@ def _decide(deps: CycleDeps, seen: _Seen) -> _Outcome:
     return _Outcome(status, reason, tuple(drafts))
 
 
-def _risk_state(deps: CycleDeps, day: date) -> RiskState:
+def _block_reason(deps: CycleDeps, draft: Draft, day: date) -> Optional[str]:
+    """Why the draft must not be published, or ``None``.
+
+    In hand trading the alert channel is asked last, once nothing else blocks, so the answer is as fresh as it can be.
+    Asking can take half a minute, in which the owner may stop the wing or report a trade: all is looked at again.
+    """
+    blocked = block_reason(draft, _risk_state(deps, day, alerts_ok=True), deps.settings)
+    if blocked or deps.dry_run:
+        return blocked
+    alerts_ok = deps.alerts_ok()
+    return block_reason(draft, _risk_state(deps, day, alerts_ok), deps.settings)
+
+
+def _risk_state(deps: CycleDeps, day: date, alerts_ok: bool) -> RiskState:
+    """Only this mode's records are counted: a dry run never blocks or limits hand trading, nor the other way."""
+    open_signals = deps.store.open_signals(deps.dry_run)
     return RiskState(
         kill_on=kill_is_on(deps.kill_flag),
-        open_signal=any(signal.kind == "published" for signal in deps.store.open_signals()),
-        owner_position_open=deps.store.owner_position_open(),
-        published_today=deps.store.published_today(day),
-        alerts_ok=True if deps.dry_run else deps.alerts_ok(),
-        loss_today=loss_today(deps.store, day),
+        open_signal=any(signal.kind == "published" for signal in open_signals),
+        owner_position_open=deps.store.owner_position_open(deps.dry_run),
+        published_today=deps.store.published_today(day, deps.dry_run),
+        alerts_ok=alerts_ok,
+        loss_today=loss_today(deps.store, day, deps.dry_run),
     )
 
 

@@ -5,6 +5,9 @@ when it was made cannot be changed afterwards, only what happened to it.
 
 The owner's commands write reports from another process while the wing has the file open, so it is kept in WAL mode
 and every connection waits for a lock instead of failing. A file made before a column existed gets the column.
+
+Dry-run and hand-trading records share the file. Where a ``dry_run`` argument is given, only that mode's records are
+looked at; without it, both.
 """
 
 from __future__ import annotations
@@ -82,6 +85,7 @@ class Outgoing:
     kind: str
     text: str
     at: datetime
+    dry_run: bool  # the mode that queued it, and the only one that sends it
     stale_after: Optional[datetime] = None
     once: bool = True
 
@@ -195,6 +199,8 @@ class _AlertRow(_Base):
     last_try_at: Mapped[Optional[datetime]] = mapped_column(_UtcTime)
     stale_after: Mapped[Optional[datetime]] = mapped_column(_UtcTime)
     dropped: Mapped[Optional[bool]] = mapped_column(Boolean)
+    # Empty on alerts queued before it was kept; there was only the dry run then.
+    dry_run: Mapped[Optional[bool]] = mapped_column(Boolean)
 
 
 _LOCK_WAIT_SECONDS = 30
@@ -258,13 +264,15 @@ class SignalStore:
             row = session.get(_SignalRow, signal_id)
             return None if row is None else _signal(row)
 
-    def open_signals(self) -> list[Signal]:
+    def open_signals(self, dry_run: Optional[bool] = None) -> list[Signal]:
         """Pending or filled, of every kind and day, oldest first."""
-        return self._signals(_SignalRow.state.in_(_OPEN_STATES))
+        return self._signals(_SignalRow.state.in_(_OPEN_STATES), *_of_mode(dry_run))
 
-    def signals_on(self, day: date, kind: Optional[SignalKind] = None) -> list[Signal]:
+    def signals_on(
+        self, day: date, kind: Optional[SignalKind] = None, dry_run: Optional[bool] = None
+    ) -> list[Signal]:
         """Those made on that India day, oldest first."""
-        wanted = [_SignalRow.day == day]
+        wanted = [_SignalRow.day == day, *_of_mode(dry_run)]
         if kind is not None:
             wanted.append(_SignalRow.kind == kind)
         return self._signals(*wanted)
@@ -286,17 +294,17 @@ class SignalStore:
                 setattr(row, name, value)
             _queue(session, alerts)
 
-    def proposed_sides(self, day: date) -> set[str]:
+    def proposed_sides(self, day: date, dry_run: Optional[bool] = None) -> set[str]:
         """The directions already published or blocked that day. Baselines are not proposals of the rule."""
         statement = select(_SignalRow.direction).where(
-            _SignalRow.day == day, _SignalRow.kind.in_(("published", "blocked"))
+            _SignalRow.day == day, _SignalRow.kind.in_(("published", "blocked")), *_of_mode(dry_run)
         )
         with self._sessions() as session:
             return set(session.scalars(statement))
 
-    def published_today(self, day: date) -> int:
+    def published_today(self, day: date, dry_run: Optional[bool] = None) -> int:
         statement = select(func.count()).select_from(_SignalRow).where(
-            _SignalRow.day == day, _SignalRow.kind == "published"
+            _SignalRow.day == day, _SignalRow.kind == "published", *_of_mode(dry_run)
         )
         with self._sessions() as session:
             return int(session.scalar(statement))
@@ -318,12 +326,20 @@ class SignalStore:
         with self._sessions() as session:
             return [_copy(Report, row) for row in session.scalars(statement)]
 
-    def owner_position_open(self) -> bool:
-        """Whether the owner reported taking something, on any day, and has not reported closing it."""
-        taken = select(_ReportRow.signal_id).where(_ReportRow.action == "took")
+    def open_positions(self, dry_run: Optional[bool] = None) -> list[Report]:
+        """The owner's "took" reports, of any day, with no report of closing, oldest first. One whose signal is not
+        stored belongs to every mode."""
         closed = select(_ReportRow.signal_id).where(_ReportRow.action == "closed")
+        statement = select(_ReportRow).where(_ReportRow.action == "took", _ReportRow.signal_id.not_in(closed))
+        if dry_run is not None:
+            others = select(_SignalRow.signal_id).where(_SignalRow.dry_run.is_(not dry_run))
+            statement = statement.where(_ReportRow.signal_id.not_in(others))
         with self._sessions() as session:
-            return session.scalars(taken.where(_ReportRow.signal_id.not_in(closed)).limit(1)).first() is not None
+            return [_copy(Report, row) for row in session.scalars(statement.order_by(_ReportRow.id))]
+
+    def owner_position_open(self, dry_run: Optional[bool] = None) -> bool:
+        """Whether the owner reported taking something, on any day, and has not reported closing it."""
+        return bool(self.open_positions(dry_run))
 
     # --- alerts ---------------------------------------------------------------------------------------------------
 
@@ -352,11 +368,14 @@ class SignalStore:
         with self._sessions() as session:
             return set(session.scalars(statement))
 
-    def undelivered_alerts(self) -> list[Alert]:
+    def undelivered_alerts(self, dry_run: Optional[bool] = None) -> list[Alert]:
         """Queued, neither delivered nor dropped, oldest first."""
         statement = select(_AlertRow).where(
             _AlertRow.delivered.is_(False), _AlertRow.text.is_not(None), _AlertRow.dropped.is_not(True),
         ).order_by(_AlertRow.id)
+        if dry_run is not None:
+            queued_by_dry_run = _AlertRow.dry_run.is_not(False)
+            statement = statement.where(queued_by_dry_run if dry_run else _AlertRow.dry_run.is_(False))
         with self._sessions() as session:
             return [_alert(row) for row in session.scalars(statement)]
 
@@ -387,12 +406,17 @@ def _queue(session, alerts: Sequence[Outgoing]) -> list[int]:
                 continue
         row = _AlertRow(
             signal_id=alert.signal_id, track=alert.track, kind=alert.kind, at=alert.at, delivered=False,
-            text=alert.text, attempts=0, stale_after=alert.stale_after, dropped=False,
+            text=alert.text, attempts=0, stale_after=alert.stale_after, dropped=False, dry_run=alert.dry_run,
         )
         session.add(row)
         session.flush()
         queued.append(row.id)
     return queued
+
+
+def _of_mode(dry_run: Optional[bool]) -> tuple:
+    """The conditions that keep a query of signals to one mode."""
+    return () if dry_run is None else (_SignalRow.dry_run.is_(dry_run),)
 
 
 def _alert(row: _AlertRow) -> Alert:
