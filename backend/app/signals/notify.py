@@ -21,13 +21,16 @@ logger = logging.getLogger(__name__)
 DRY_RUN = "DRY RUN, do not trade"
 
 _IST = ZoneInfo("Asia/Kolkata")
-_OWN_FILL = "This is based on the system's own fill, not on a price you reported."
-# The only wording that asks for a sale. The owner may hold nothing (never bought, or the stop order already sold),
-# and selling an option that is not held opens a short position with an open-ended loss.
-_SELL_IF_HELD = (
-    "If you still hold it (check that your stop order has not filled): cancel your stop order, then sell.\n"
-    "If you do not hold it, do NOT sell."
-)
+_OWN_FILL = ("This is based on the system's own fill, not on a price you reported. "
+             "If you did not buy, do nothing.")
+
+# Every wording that asks for a sale is made from these. The owner may hold nothing (never bought, or the stop order
+# already sold), and selling an option that is not held opens a short position with an open-ended loss. A stop order
+# left waiting after the option is gone does the same.
+_STILL_HOLD = "still hold it (check that your stop order has not filled)"
+_SELL_IF_HELD = f"If you {_STILL_HOLD}: cancel your stop order, then sell."
+_ONLY_IF_HELD = f"and only if you {_STILL_HOLD}: cancel your stop order, then sell."  # after "When you close it, "
+_NOT_HELD = "If you do not hold it, do NOT sell. Cancel any stop order still waiting for it."
 _TEST_MESSAGE = "KALYX signal wing: test message. Alerts reach this chat."
 
 
@@ -101,6 +104,7 @@ def signal_text(signal: Signal, reason: str = "") -> str:
         lines.append(f"{held_back}: {reason}" if reason else held_back)
     elif not signal.dry_run:
         lines.append(f"After you buy, place your own stop order with the broker at {signal.stop:.2f}")
+        lines.append(f"When you close it, {_ONLY_IF_HELD}")
     return _about(signal, *lines)
 
 
@@ -122,8 +126,9 @@ def msg_expired(sig: Signal) -> str:
         f"Do not buy. The limit of {sig.limit:.2f} was valid until {india_time(sig.valid_until)} IST.",
         "If your buy order is still waiting at the broker, cancel it.",
         # The system samples prices, so an order can fill without it seeing, and nothing watches that position.
-        f"If your order already filled, this system is NOT watching it: keep your stop order at {sig.stop:.2f} "
-        f"and close it by {_exit_time(sig)} IST.",
+        f"If your order already filled, this system is NOT watching it: keep your stop order at {sig.stop:.2f}.",
+        f"When you close it (by {_exit_time(sig)} IST at the latest), {_ONLY_IF_HELD}",
+        "If your order did not fill, do not sell anything. Cancel any stop order still waiting for it.",
     )
 
 
@@ -165,7 +170,8 @@ def msg_time_warning(sig: Signal, *, system_fill: bool = False) -> str:
     return _about(
         sig,
         f"TIME WARNING {sig.signal_id}: {sig.symbol} is still open.",
-        f"It must be closed by {_exit_time(sig)} IST.",
+        f"If you {_STILL_HOLD}: close it by {_exit_time(sig)} IST, cancelling your stop order then selling.",
+        _NOT_HELD,
         *_basis(system_fill),
     )
 
@@ -190,6 +196,8 @@ def msg_data_lost(sig: Signal) -> str:
         f"DATA LOST {sig.signal_id}: {sig.symbol}",
         "Price data is lost or stale: manage this position yourself.",
         "No stop, target or index alert can be relied on until data is back. Check your stop order at the broker.",
+        f"If you close it, {_ONLY_IF_HELD}",
+        _NOT_HELD,
     )
 
 
@@ -216,20 +224,26 @@ def msg_watching(sigs: Sequence[Signal]) -> str:
 
 
 def msg_kill_on() -> str:
-    return "Kill switch is on: no new signal will be published. Anything already open is still yours to close."
+    return "\n".join([
+        "Kill switch is on: no new signal will be published. Anything you already hold is still yours to close.",
+        f"When you close it, {_ONLY_IF_HELD}",
+        _NOT_HELD,
+    ])
 
 
 def msg_owner_levels(sig: Signal, price: float, stop: float, target: float) -> str:
     """The levels worked out from the price the owner reported paying. A dry run asks for no order."""
-    order = () if sig.dry_run else (
-        f"Set your own stop order with the broker at {stop:.2f}. If you already placed one at another price, "
-        "change it; do not add a second.",
+    orders = () if sig.dry_run else (
+        f"If you {_STILL_HOLD}: set your own stop order with the broker at {stop:.2f}. If you already placed one "
+        "at another price, change it; do not add a second.",
+        _NOT_HELD,
+        f"When you close it, {_ONLY_IF_HELD}",
     )
     return _about(
         sig,
         f"YOUR LEVELS {sig.signal_id}: {sig.symbol}",
         f"Reported buy {price:.2f}   stop {stop:.2f}   target {target:.2f}",
-        *order,
+        *orders,
         f"Exit by {_exit_time(sig)} IST   Wrong if NIFTY {_wrong_side(sig)} {_level(sig.invalidation)}",
     )
 
@@ -251,9 +265,7 @@ def _bid(price: float, at: datetime) -> str:
 
 def _sell_if_held(system_fill: bool) -> tuple[str, ...]:
     """How every exit alert ends."""
-    if not system_fill:
-        return (_SELL_IF_HELD,)
-    return (_SELL_IF_HELD, f"{_OWN_FILL} If you did not buy, do nothing.")
+    return (_SELL_IF_HELD, _NOT_HELD, *_basis(system_fill))
 
 
 def _wrong_side(sig: Signal) -> str:
