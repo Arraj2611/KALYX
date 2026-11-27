@@ -108,13 +108,14 @@ Only one `run` or `record` works at a time. Open a second PowerShell window for 
 1. Before 09:15 India time: `cd backend`, then `python -m app.signals run --hand-trading`. Check that the test
    message and "Watcher restarted" reach your phone.
 2. A `SIGNAL` arrives. Decide. The buy limit is good for 3 minutes.
-3. **If you buy:** place your own stop order with the broker at once, then report `took SIGNAL_ID PRICE`. Within a
-   minute `YOUR LEVELS` arrives with the stop and target worked out from your price. Change your stop order to that
-   stop; do not add a second one. **If `YOUR LEVELS` does not arrive, nothing is watching.**
+3. **If you buy:** place your own stop order with the broker at once, then report `took SIGNAL_ID PRICE` **right
+   away** (it is refused once the system has expired or closed the signal; see below). Within a minute `YOUR LEVELS`
+   arrives with the stop and target worked out from your price. Change your stop order to that stop; do not add a
+   second one. **If `YOUR LEVELS` does not arrive, nothing is watching.**
 4. **If you do not buy:** report `skipped SIGNAL_ID`.
 5. **When you sell:** first check you still hold it, cancel your stop order, check it shows cancelled (if it shows
    filled, do **not** sell), then sell. Then report `closed SIGNAL_ID PRICE`.
-6. **Report the close on the same day, before midnight India time.**
+6. **Report the close as soon as you have sold.** Until you do, no new signal is published.
 
 Selling an option you do not hold opens a short position with an open-ended loss. A stop order left waiting after
 you have sold can do the same. Always check your broker's order book.
@@ -124,18 +125,40 @@ you have sold can do the same. Always check your broker's order book.
 A refused report changes nothing and the command says why. Refused:
 
 - an unknown id, a blocked signal or a baseline record;
-- a signal from an earlier day (India time);
+- a signal from an earlier day (India time), except `closed` for a position you reported with `took` and have not
+  closed;
 - a price that is not a number above 0 (write `140.55`, without commas);
-- `took` or `skipped` after the signal expired, or after the system closed it. **If you did buy it, the system does
-  not follow it**: keep your stop order at the broker, manage it yourself, and run `stop` while you hold it;
+- a price too far from the signal's limit: `took` must be from 0.5 to 1.5 times the limit, `closed` at most 10 times
+  the limit. The refusal names the allowed range;
+- `took` or `skipped` after the signal expired, or after the system closed it (see below);
 - `took` twice, `skipped` after `took`, or anything after `closed` or `skipped`;
 - `closed` without `took`.
 
-**A position reported with `took` blocks every new signal (`owner_position_open`) until you report `closed`. If you
-have not done that by midnight India time, it can no longer be reported, no command removes it, and hand trading
-stays blocked.** `status` and the start of `run` name any such position.
+A position reported with `took` blocks every new signal (`owner_position_open`) until you report `closed`. You can
+report that close on a later day too; the command says it was recorded late. Nothing watches a position after the day
+of its signal. `status` and the start of `run` name any position still open.
 
-There is no way to correct a report. Check the id and the price before pressing Enter.
+There is no way to correct a report. A mistake inside the allowed range is recorded as typed, so check the id and the
+price before pressing Enter.
+
+### `took` is refused once the system has expired or closed the signal
+
+This happens when the buy limit ended and the system did not count the signal as bought, or when the system's own
+record already reached its target, stop, index level or exit time before your report. It can happen within seconds of
+a signal.
+
+**If you bought it anyway, nothing watches that position.** No levels and no further alerts come for it, it does not
+block the next signal, and the daily loss stop does not see your prices. `closed` is refused too, as there is no
+`took` to close. What you must do:
+
+1. Check whether your stop order has filled. If you still hold the option, make sure **one** stop order is waiting at
+   the broker at the signal's stop (do not add a second).
+2. Run `python -m app.signals stop`, so that no new signal is published while you hold it.
+3. Manage and sell it yourself, by 15:10: cancel the stop order, check it shows cancelled (if it shows filled, do
+   **not** sell), then sell.
+4. Run `python -m app.signals resume` once you hold nothing.
+
+If you do not hold it, cancel any order still waiting for it.
 
 ## Messages and what to do
 
@@ -149,7 +172,7 @@ there is nothing to clear.
 | Message starts with | Meaning | What to do |
 |---|---|---|
 | `SIGNAL ... published` | A new signal: contract, limit, stop, target, exit time, index level. | If you take it, buy at the limit or better before it ends, place your stop order, report `took`. Otherwise report `skipped`. |
-| `EXPIRED` | The limit ended and the system did not count it as bought. | Cancel an unfilled buy order. If yours filled, the system is **not** watching it: keep one stop order waiting and manage it yourself. |
+| `EXPIRED` | The limit ended and the system did not count it as bought. | Cancel an unfilled buy order. If yours filled and you had not reported `took`, the system is **not** watching it and `took` is now refused: see "`took` is refused" above. |
 | `LIMIT ENDED` | The limit ended; the system counted it as bought. | Cancel an unfilled buy order. If the message asks for a stop order (no exit alert came yet) and you still hold the option, make sure one stop order is waiting, and report `took`. |
 | `YOUR LEVELS` | Stop and target from the price you reported. | Set your stop order to that stop. |
 | `TARGET reached` | The bid reached the target. | Cancel the stop order, check it shows cancelled, sell. Report `closed`. |

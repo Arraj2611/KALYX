@@ -1,7 +1,8 @@
 """What the owner tells the wing and asks it: reports of their own trades, and the status of the day.
 
 A report decides what blocks the next signal and which alerts go on, so a doubtful one is refused and nothing is
-changed. A report is only recorded here. The watcher of a running ``run`` reads it and sends what follows from it;
+changed. It is taken on the day of its signal, except the close of a position still open, which may come later.
+A report is only recorded here. The watcher of a running ``run`` reads it and sends what follows from it;
 what is said here is what to expect, and plainly when nothing is watching.
 """
 
@@ -11,6 +12,7 @@ import math
 from collections import Counter
 from dataclasses import dataclass
 from datetime import date, datetime
+from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from pathlib import Path
 from typing import Optional
 from zoneinfo import ZoneInfo
@@ -23,6 +25,11 @@ from app.signals.store import Signal, SignalStore
 
 _IST = ZoneInfo("Asia/Kolkata")
 _STOP_COMMAND = "python -m app.signals stop"
+# A reported price is held to these multiples of the signal's limit, so that a mistyped one (14055 for 140.55) is
+# not recorded: the owner's stop and target, and the day's loss, are worked out from it.
+_TOOK_FROM, _TOOK_TO = Decimal("0.5"), Decimal("1.5")
+_CLOSED_TO = Decimal("10")  # and above 0
+_PAISA = Decimal("0.01")
 # As in the alerts: an order is asked for only if the option is still held. A stop order left waiting after it is gone
 # sells what is not held, which opens a short position.
 _IF_HELD = "still hold it (check that your stop order has not filled)"
@@ -44,6 +51,7 @@ class Recorded:
     signal: Signal
     action: str  # took, skipped or closed
     price: Optional[float]
+    late: bool = False  # a close recorded after the day of its signal
 
 
 # --- reports ------------------------------------------------------------------------------------------------------
@@ -62,17 +70,22 @@ def record_report(
         why = {"blocked": "was blocked: it was not to be bought", "baseline": "is a baseline record, not a signal"}
         raise Refused(f"{signal_id} {why[made.kind]}")
     done = {report.action for report in store.reports(signal_id)}
-    if _day(made.created_at) != _day(now):
+    late = _day(made.created_at) != _day(now)
+    if late:
+        # Only the close of a position still open: it blocks every new signal until it is reported.
         held = "took" in done and "closed" not in done
-        advice = (
-            "The position you reported stays open in the records, so new signals stay blocked.",
-        ) if held else ()
-        raise Refused(
-            f"{signal_id} is from an earlier day; a report is taken only on the day of its signal (India time)", *advice
-        )
+        if not (held and action == "closed"):
+            advice = (
+                "The position you reported is still open and blocks new signals. Once you have sold it, report: "
+                f"closed {signal_id} PRICE",
+            ) if held else ()
+            raise Refused(f"{signal_id} is from an earlier day (India time); after the day of a signal only the close "
+                          "of a position you reported taking is accepted", *advice)
     _check(made, action, done, now)
+    if price is not None:
+        _check_range(made, action, price, price_text)
     store.add_report(signal_id, action, price, now)
-    return Recorded(made, action, price)
+    return Recorded(made, action, price, late)
 
 
 def _price(text: Optional[str]) -> float:
@@ -85,8 +98,28 @@ def _price(text: Optional[str]) -> float:
     return price
 
 
+def _check_range(made: Signal, action: str, price: float, typed: str) -> None:
+    """Refuse a price too far from the signal's limit to be meant. Worked out in decimal, and the range is shown
+    rounded inwards to the paisa, so that both ends shown are accepted."""
+    limit, exact = Decimal(str(made.limit)), Decimal(str(price))
+    highest = limit * (_TOOK_TO if action == "took" else _CLOSED_TO)
+    shown = highest.quantize(_PAISA, rounding=ROUND_FLOOR)
+    if action == "took":
+        lowest = limit * _TOOK_FROM
+        fits = lowest <= exact <= highest
+        allowed = f"from {lowest.quantize(_PAISA, rounding=ROUND_CEILING)} to {shown}"
+        rule = f"{_TOOK_FROM} to {_TOOK_TO} times"
+    else:
+        fits = exact <= highest  # that it is above 0 is already checked
+        allowed = f"above 0 and at most {shown}"
+        rule = f"at most {_CLOSED_TO} times"
+    if not fits:
+        raise Refused(f"the price for {action} must be {allowed} ({rule} the limit of {made.limit:.2f}); "
+                      f"got {typed!r}")
+
+
 def _check(made: Signal, action: str, done: set[str], now: datetime) -> None:
-    """The rules on a published signal of today."""
+    """What a published signal and the reports already made on it allow."""
     signal_id = made.signal_id
     if done & {"closed", "skipped"}:
         how = "closed" if "closed" in done else "skipped"
@@ -131,7 +164,11 @@ def after_report(recorded: Recorded, holder: Optional[Holder], now: datetime, se
     """What the owner is told once a report is recorded: what happens next."""
     made = recorded.signal
     price = "" if recorded.price is None else f" at {recorded.price:.2f}"
-    lines = [f"Recorded: {recorded.action} {made.signal_id} {made.symbol}{price}."]
+    said = f"{recorded.action} {made.signal_id} {made.symbol}{price}"
+    if recorded.late:
+        lines = [f"Recorded late: {said}. The signal is from {_day(made.created_at).isoformat()}."]
+    else:
+        lines = [f"Recorded: {said}."]
     if made.dry_run:
         lines.append(f"{DRY_RUN}: this is a dry-run signal.")
     if recorded.action == "took":
@@ -192,12 +229,10 @@ def position_reminders(store: SignalStore, now: datetime, dry_run: bool) -> list
     lines = []
     for position in store.open_positions(dry_run):
         made = store.signal(position.signal_id)
-        said = f"You reported taking {position.signal_id} and have not reported closing it: new signals are blocked."
-        if made is not None and _day(made.created_at) == _day(now):
-            said += (f" Once closed, report it before midnight India time with: closed {position.signal_id} PRICE "
-                     "(it cannot be reported later).")
-        else:
-            said += " It is from an earlier day, so it can no longer be reported and the block stays."
+        said = (f"You reported taking {position.signal_id} and have not reported closing it: new signals are blocked. "
+                f"Once you have sold it, report: closed {position.signal_id} PRICE")
+        if made is not None and _day(made.created_at) != _day(now):
+            said += f"  (It is from an earlier day: nothing watches it, so if you {_IF_HELD}, manage it yourself.)"
         lines.append(said)
     return lines
 
@@ -245,7 +280,8 @@ def status_lines(
         mode = "" if made is None else f" ({_mode(made)})"
         old = "" if made is not None and _day(made.created_at) == today else ", from an earlier day"
         price = "" if position.price is None else f" at {position.price:.2f}"
-        lines.append(f"Reported taken and not closed: {position.signal_id}{price}{mode}{old}: it blocks new signals")
+        lines.append(f"Reported taken and not closed: {position.signal_id}{price}{mode}{old}: it blocks new signals "
+                     f"until you report closed {position.signal_id} PRICE")
     return lines
 
 

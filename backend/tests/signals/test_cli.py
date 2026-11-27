@@ -204,10 +204,10 @@ def test_hand_trading_says_what_blocks_new_signals_when_it_starts(tmp_path, caps
     out = capsys.readouterr().out
     assert "Kill switch is on" in out
     assert f"You reported taking {ID} and have not reported closing it" in out
-    assert f"closed {ID} PRICE" in out and "before midnight India time" in out
+    assert f"report: closed {ID} PRICE" in out and "earlier day" not in out
 
 
-def test_an_earlier_days_open_position_is_said_to_be_beyond_a_report(tmp_path, capsys):
+def test_an_earlier_days_open_position_is_named_with_how_to_close_it(tmp_path, capsys):
     cli = Cli(tmp_path)
     cli.add("20261126-1000-01", created_at=ist(10, 0, day=26), state="expired")
     cli.wing.store.add_report("20261126-1000-01", "took", 140.0, ist(10, 1, day=26))
@@ -216,7 +216,8 @@ def test_an_earlier_days_open_position_is_said_to_be_beyond_a_report(tmp_path, c
     assert cli.do("run", "--hand-trading") == 130
 
     out = capsys.readouterr().out
-    assert "20261126-1000-01" in out and "can no longer be reported" in out
+    assert "report: closed 20261126-1000-01 PRICE" in out and "earlier day" in out
+    assert "nothing watches it" in out
     assert cli.wing.decisions()[0].reason == "owner_position_open"
 
 
@@ -511,7 +512,13 @@ REFUSED = {
     "an earlier day": (dict(created_at=ist(9, 36, day=26), state="pending", valid_until=ist(23, 0, day=27)), [],
                        ("took", "skipped", "closed"), "earlier day"),
     "an earlier day, taken": (dict(created_at=ist(9, 36, day=26), state="filled"), [("took", 141.0)],
-                              ("closed",), "earlier day"),
+                              ("took", "skipped"), "earlier day"),
+    "an earlier day, closed": (dict(created_at=ist(9, 36, day=26), state="exited"),
+                               [("took", 141.0), ("closed", 150.0)], ("took", "skipped", "closed"), "earlier day"),
+    "an earlier day, blocked": (dict(created_at=ist(9, 36, day=26), kind="blocked"), [("took", 141.0)],
+                                ("closed",), "blocked"),
+    "an earlier day, baseline": (dict(created_at=ist(9, 36, day=26), kind="baseline"), [("took", 141.0)],
+                                 ("closed",), "baseline"),
 }
 
 
@@ -556,14 +563,112 @@ def test_a_refused_took_of_a_live_signal_says_what_to_do_if_it_was_bought(tmp_pa
     assert "cancel any order still waiting" in out
 
 
-def test_a_refused_close_of_an_earlier_day_says_signals_stay_blocked(tmp_path, capsys):
+@pytest.mark.parametrize("dry_run", [True, False])
+@pytest.mark.parametrize("state", ["expired", "exited", "unscored", "filled"])
+def test_an_earlier_days_open_position_can_be_closed_late(tmp_path, capsys, dry_run, state):
+    cli = Cli(tmp_path)
+    cli.add("20261126-1000-01", created_at=ist(10, 0, day=26), state=state, dry_run=dry_run)
+    cli.wing.store.add_report("20261126-1000-01", "took", 140.0, ist(10, 1, day=26))
+    assert cli.wing.store.owner_position_open(dry_run)
+
+    assert cli.do("closed", "20261126-1000-01", "150") == 0
+
+    out = capsys.readouterr().out
+    assert "Recorded late: closed 20261126-1000-01" in out and "2026-11-26" in out
+    assert ("cancel any stop order still waiting" in out) is not dry_run
+    assert cli.reports("20261126-1000-01") == [("took", 140.0), ("closed", 150.0)]
+    assert cli.wing.store.reports("20261126-1000-01")[-1].at == BREAKOUT
+    assert not cli.wing.store.owner_position_open() and cli.phone.texts == []
+
+
+def test_after_a_late_close_signals_are_published_again(tmp_path):
+    cli = Cli(tmp_path)
+    cli.wing.dry_run = False
+    cli.add("20261126-1000-01", created_at=ist(10, 0, day=26), state="unscored")
+    cli.wing.store.add_report("20261126-1000-01", "took", 140.0, ist(10, 1, day=26))
+
+    cli.do("closed", "20261126-1000-01", "150")
+
+    assert cli.wing.cycle().status == "published"
+
+
+def test_a_report_on_the_day_itself_is_not_called_late(tmp_path, capsys):
+    cli = Cli(tmp_path)
+    cli.add(state="filled")
+    cli.wing.store.add_report(ID, "took", 141.0, ist(9, 37))
+
+    assert cli.do("closed", ID, "150") == 0
+
+    assert "late" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("action", ["took", "skipped"])
+def test_another_report_on_an_earlier_days_open_position_says_how_to_close_it(tmp_path, capsys, action):
     cli = Cli(tmp_path)
     cli.add("20261126-1000-01", created_at=ist(10, 0, day=26), state="filled")
     cli.wing.store.add_report("20261126-1000-01", "took", 140.0, ist(10, 1, day=26))
 
-    assert cli.do("closed", "20261126-1000-01", "150") == 2
+    assert cli.do(action, "20261126-1000-01", *(["150"] if action == "took" else [])) == 2
 
-    assert "new signals stay blocked" in capsys.readouterr().out and cli.wing.store.owner_position_open()
+    assert "closed 20261126-1000-01 PRICE" in capsys.readouterr().out and cli.wing.store.owner_position_open()
+
+
+# The signal's limit is 140.55 unless given: "took" from 0.5 to 1.5 times it, "closed" up to 10 times it.
+@pytest.mark.parametrize("action, limit, price", [
+    ("took", 140.55, "70.28"), ("took", 140.55, "140.55"), ("took", 140.55, "210.82"),
+    ("took", 140.55, "70.275"), ("took", 140.55, "210.825"),
+    ("took", 100.0, "50"), ("took", 100.0, "150"),
+    ("closed", 140.55, "0.05"), ("closed", 140.55, "1405.50"), ("closed", 100.0, "1000"),
+])
+def test_a_price_within_the_range_of_the_limit_is_recorded(tmp_path, action, limit, price):
+    cli = Cli(tmp_path)
+    cli.add(state="filled", limit=limit)
+    if action == "closed":
+        cli.wing.store.add_report(ID, "took", limit, ist(9, 37))
+
+    assert cli.do(action, ID, price) == 0
+
+    assert cli.reports()[-1] == (action, float(price))
+
+
+@pytest.mark.parametrize("action, limit, price, allowed", [
+    ("took", 140.55, "14055", "from 70.28 to 210.82"),  # the point left out of 140.55
+    ("took", 140.55, "14.055", "from 70.28 to 210.82"),
+    ("took", 140.55, "70.27", "from 70.28 to 210.82"),
+    ("took", 140.55, "210.83", "from 70.28 to 210.82"),
+    ("took", 100.0, "49.99", "from 50.00 to 150.00"),
+    ("took", 100.0, "150.01", "from 50.00 to 150.00"),
+    ("closed", 140.55, "14055", "above 0 and at most 1405.50"),
+    ("closed", 140.55, "1405.51", "above 0 and at most 1405.50"),
+    ("closed", 100.0, "1000.01", "above 0 and at most 1000.00"),
+    ("closed", 100.0, "1e308", "above 0 and at most 1000.00"),
+])
+def test_a_price_far_from_the_limit_is_refused_with_the_allowed_range(
+    tmp_path, capsys, action, limit, price, allowed,
+):
+    cli = Cli(tmp_path)
+    made = cli.add(state="filled", limit=limit)
+    before = []
+    if action == "closed":
+        cli.wing.store.add_report(ID, "took", limit, ist(9, 37))
+        before = [("took", limit)]
+
+    assert cli.do(action, ID, price) == 2
+
+    out = capsys.readouterr().out
+    assert out.startswith("Refused") and allowed in out and f"limit of {limit:.2f}" in out
+    assert price in out and "Nothing was changed" in out
+    assert cli.reports() == before and cli.wing.store.signal(ID) == made and cli.phone.texts == []
+
+
+def test_a_late_close_is_held_to_the_same_range(tmp_path, capsys):
+    cli = Cli(tmp_path)
+    cli.add("20261126-1000-01", created_at=ist(10, 0, day=26), state="unscored")
+    cli.wing.store.add_report("20261126-1000-01", "took", 140.0, ist(10, 1, day=26))
+
+    assert cli.do("closed", "20261126-1000-01", "14055") == 2
+
+    assert "at most 1405.50" in capsys.readouterr().out and cli.wing.store.owner_position_open()
 
 
 @pytest.mark.parametrize("price", ["0", "0.0", "-5", "-0.05", "nan", "inf", "Infinity", "1e999", "abc", "1,40", "",
