@@ -6,7 +6,7 @@ same decisions. A signal exists only once it is stored: what cannot be written i
 
 from __future__ import annotations
 
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from datetime import date, datetime
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
@@ -18,7 +18,7 @@ from app.signals.builder import Draft, RiskState, block_reason, build
 from app.signals.models import Clock, DataError, MarketData
 from app.signals.proposer import baseline, candles_stale, propose
 from app.signals.settings import SignalSettings
-from app.signals.snapshot import data_problems, save_snapshot, take_snapshot
+from app.signals.snapshot import data_problems, index_frozen, previous_snapshot, save_snapshot, take_snapshot
 from app.signals.store import Signal, SignalKind, SignalStore
 from harness.store import EventStore
 
@@ -52,6 +52,7 @@ class Decision:
     signal: Optional[Signal]
     at: datetime  # aware UTC
     recorded: bool = True
+    first_error: Optional[str] = None  # the snapshot's first error, if it had any; shown, not recorded
 
 
 @dataclass
@@ -60,6 +61,7 @@ class _Seen:
 
     at: Optional[datetime] = None
     snapshot_key: Optional[str] = None
+    first_error: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -78,13 +80,14 @@ def run_cycle(deps: CycleDeps) -> Decision:
         outcome = _failed(error)
     at = seen.at or deps.clock()
     try:
-        return _record(deps, at, seen.snapshot_key, outcome)
+        return replace(_record(deps, at, seen.snapshot_key, outcome), first_error=seen.first_error)
     except Exception as error:  # nothing of that cycle was written: say so in its place
         outcome = _failed(error)
     try:
-        return _record(deps, at, seen.snapshot_key, outcome)
+        return replace(_record(deps, at, seen.snapshot_key, outcome), first_error=seen.first_error)
     except Exception as error:
-        return Decision("no_trade", f"decision not stored: {type(error).__name__}", None, at, recorded=False)
+        return Decision("no_trade", f"decision not stored: {type(error).__name__}", None, at, recorded=False,
+                        first_error=seen.first_error)
 
 
 def kill_is_on(path: Path) -> bool:
@@ -122,6 +125,7 @@ def loss_today(store: SignalStore, day: date, dry_run: Optional[bool] = None) ->
 def _decide(deps: CycleDeps, seen: _Seen) -> _Outcome:
     settings = deps.settings
     snap = take_snapshot(deps.data, deps.clock, settings)
+    seen.first_error = snap.errors[0] if snap.errors else None
     key = save_snapshot(deps.events, snap)
     now = snap.taken_at
     seen.at, seen.snapshot_key = now, key
@@ -130,6 +134,10 @@ def _decide(deps: CycleDeps, seen: _Seen) -> _Outcome:
     problems = [code for code in data_problems(snap, now, settings, deps.calendar) if ":" not in code]
     if problems:
         return _no_trade(", ".join(problems))
+    # The index sets the strikes, the delta, the level that proves a signal wrong and the baseline: a stuck one is
+    # no index. Judged from the stored snapshots alone, so that a replay decides the same.
+    if index_frozen(previous_snapshot(deps.events, snap), snap):
+        return _no_trade("index_frozen")
     if candles_stale(snap.candles, now, settings):
         return _no_trade("stale_candles")
 

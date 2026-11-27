@@ -20,7 +20,7 @@ from app.signals import __main__ as command
 from app.signals import notify
 from app.signals.watcher import Watcher
 from tests.signals.test_cycle import (
-    BACKEND, BREAKOUT, CALL, SECRET, TODAY, Dry, Wing, interrupt, ist, market, quiet, stored_signal,
+    BACKEND, BREAKOUT, CALL, DOWN, SECRET, TODAY, UP, Dry, Wing, interrupt, ist, market, quiet, stored_signal,
 )
 
 ID = "20261127-0936-01"
@@ -43,6 +43,12 @@ class Phone:
 
 def is_test_message(text: str) -> bool:
     return "test message" in text
+
+
+@pytest.fixture(autouse=True)
+def kill_flag_in_tmp(tmp_path, monkeypatch):
+    """``stop`` makes the flag at the package's path first: here, the one the fake dependencies use."""
+    monkeypatch.setattr(command, "KILL_FLAG_PATH", tmp_path / "kill.flag")
 
 
 class Cli(Dry):
@@ -111,6 +117,65 @@ def test_hand_trading_refuses_when_the_test_message_fails(tmp_path, capsys):
     assert len(cli.phone.texts) == 1 and is_test_message(cli.phone.texts[0])
     assert cli.wing.signals() == [] and cli.wing.decisions() == [] and cli.slept == []
     assert not cli.lock.exists()
+
+
+@pytest.mark.parametrize("position", ["system", "owner"])
+def test_with_telegram_down_hand_trading_still_watches_an_open_position_and_publishes_nothing(
+    tmp_path, capsys, position,
+):
+    cli = Cli(tmp_path, phone=Phone(answer=lambda text: False))
+    if position == "system":
+        cli.add(state="filled", fill_price=140.55)  # published today, open in the system's record
+    else:
+        cli.add(state="expired")
+        cli.wing.store.add_report(ID, "took", 141.0, ist(9, 37))
+    cli.until(ist(9, 37, 40))
+
+    assert cli.do("run", "--hand-trading") == 130
+
+    out = capsys.readouterr().out
+    assert "did not reach Telegram" in out and "watching starts anyway" in out and "HAND TRADING:" in out
+    assert cli.wing.decisions() and all(d.status != "published" for d in cli.wing.decisions())
+    assert not any(text.startswith("SIGNAL") for text in cli.phone.texts)
+    assert any(text.startswith("Watcher restarted") and ID in text for text in cli.phone.texts)  # tried
+    if position == "owner":
+        assert "YOUR LEVELS" in out
+
+
+@pytest.mark.parametrize("changed", [
+    dict(),  # nothing at all
+    dict(created_at=ist(10, 0, day=26), state="filled", fill_price=140.55),  # only an earlier day's
+])
+def test_with_telegram_down_and_no_position_of_today_hand_trading_refuses(tmp_path, capsys, changed):
+    cli = Cli(tmp_path, phone=Phone(answer=lambda text: False))
+    if changed:
+        cli.add("20261126-1000-01", **changed)
+        cli.wing.store.add_report("20261126-1000-01", "took", 141.0, ist(10, 1, day=26))
+
+    assert cli.do("run", "--hand-trading") == 2
+
+    assert "Cannot start hand trading" in capsys.readouterr().out and cli.wing.decisions() == []
+
+
+def test_a_signal_is_sent_at_once_when_the_test_message_before_it_arrives(tmp_path):
+    # The restart announcement fails, so the sender waits before trying again; the test message right before the
+    # signal arrived, so the signal must not wait out that pause.
+    failed = []
+    sent_at = {}
+
+    def answer(text):
+        if text.startswith("Watcher restarted") and not failed:
+            failed.append(True)
+            return False
+        sent_at.setdefault(text.splitlines()[0][:6], cli.clock())
+        return True
+
+    cli = Cli(tmp_path, phone=Phone(answer=answer))
+    cli.until(ist(9, 36, 50))
+
+    assert cli.do("run", "--hand-trading") == 130
+
+    assert sent_at["SIGNAL"] == BREAKOUT
 
 
 def test_a_telegram_service_that_raises_is_a_failed_test_message_and_shows_no_secret(tmp_path, capsys):
@@ -454,9 +519,10 @@ def test_took_of_a_dry_run_signal_says_so(tmp_path, capsys):
 
 
 def test_took_after_the_close_says_nothing_will_watch(tmp_path, capsys):
+    # Only a dry run's: a hand-trading "took" is refused after the exit time.
     cli = Cli(tmp_path, ist(15, 30))
-    cli.add(state="filled", fill_price=140.55)
-    cli.lock.write_text("4321 run --hand-trading")
+    cli.add(state="filled", fill_price=140.55, dry_run=True)
+    cli.lock.write_text("4321 run")
 
     assert cli.do("took", ID, "141") == 0
 
@@ -495,14 +561,25 @@ def test_skipped_is_recorded(tmp_path, capsys, state):
     assert cli.do("skipped", ID) == 0
 
     assert cli.reports() == [("skipped", None)] and cli.phone.texts == []
-    assert "cancel it" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "If a buy order for it is still waiting at the broker, cancel it." in out
+    assert "If you do not hold it, cancel any stop order still waiting for it." in out
 
 
 REFUSED = {
-    "expired": (dict(state="expired"), [], ("took", "skipped"), "expired"),
-    "past its limit": (dict(state="pending", valid_until=ist(9, 36, 29)), [], ("took", "skipped"), "expired"),
-    "closed by the system": (dict(state="exited"), [], ("took", "skipped"), "already closed"),
-    "unscored": (dict(state="unscored"), [], ("took", "skipped"), "already closed"),
+    # A hand-trading "took" is refused on its own day only after the exit time; "skipped" and a dry run's "took"
+    # follow the system's record.
+    "expired": (dict(state="expired"), [], ("skipped",), "expired"),
+    "past its limit": (dict(state="pending", valid_until=ist(9, 36, 29)), [], ("skipped",), "expired"),
+    "closed by the system": (dict(state="exited"), [], ("skipped",), "already closed"),
+    "unscored": (dict(state="unscored"), [], ("skipped",), "already closed"),
+    "expired, dry run": (dict(state="expired", dry_run=True), [], ("took", "skipped"), "expired"),
+    "past its limit, dry run": (dict(state="pending", valid_until=ist(9, 36, 29), dry_run=True), [],
+                                ("took", "skipped"), "expired"),
+    "closed by the system, dry run": (dict(state="exited", dry_run=True), [], ("took", "skipped"), "already closed"),
+    "past its exit time": (dict(state="filled", time_stop=ist(9, 36)), [], ("took",), "past its exit time of 09:36"),
+    "past its exit time, expired": (dict(state="expired", time_stop=ist(9, 36, 30)), [], ("took",),
+                                    "past its exit time"),
     "closed by report": (dict(state="filled"), [("took", 141.0), ("closed", 150.0)],
                          ("took", "skipped", "closed"), "already closed"),
     "skipped": (dict(state="filled"), [("skipped", None)], ("took", "skipped", "closed"), "already closed"),
@@ -550,10 +627,10 @@ def test_an_unknown_signal_is_refused(tmp_path, capsys, arguments):
     assert cli.reports() == [] and cli.reports(arguments[1]) == []
 
 
-@pytest.mark.parametrize("state", ["expired", "exited"])
+@pytest.mark.parametrize("state", ["expired", "exited", "filled"])
 def test_a_refused_took_of_a_live_signal_says_what_to_do_if_it_was_bought(tmp_path, capsys, state):
     cli = Cli(tmp_path)
-    cli.add(state=state)
+    cli.add(state=state, time_stop=ist(9, 36))
 
     assert cli.do("took", ID, "141") == 2
 
@@ -710,16 +787,58 @@ def test_closed_without_took_is_refused(tmp_path, capsys):
     assert f"took {ID} PRICE" in out
 
 
-@pytest.mark.parametrize("state", ["expired", "exited", "unscored"])
-def test_closed_without_took_does_not_ask_for_a_report_that_would_be_refused(tmp_path, capsys, state):
+@pytest.mark.parametrize("changed", [
+    dict(state="expired", dry_run=True), dict(state="exited", dry_run=True), dict(state="unscored", dry_run=True),
+    dict(state="filled", time_stop=ist(9, 36)),
+])
+def test_closed_without_took_does_not_ask_for_a_report_that_would_be_refused(tmp_path, capsys, changed):
     cli = Cli(tmp_path)
-    cli.add(state=state)
+    cli.add(**changed)
 
     assert cli.do("closed", ID, "150") == 2
 
     out = capsys.readouterr().out
     assert "have not reported taking" in out and f"took {ID} PRICE" not in out
     assert "can no longer be reported as taken" in out
+
+
+@pytest.mark.parametrize("state", ["expired", "exited", "unscored"])
+def test_closed_without_took_asks_for_took_while_a_hand_trading_took_is_still_accepted(tmp_path, capsys, state):
+    cli = Cli(tmp_path)
+    cli.add(state=state)
+
+    assert cli.do("closed", ID, "150") == 2
+
+    assert f"took {ID} PRICE" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("changed", [
+    dict(state="pending"), dict(state="pending", valid_until=ist(9, 36, 29)), dict(state="filled"),
+    dict(state="exited"), dict(state="expired"), dict(state="unscored"),
+])
+def test_a_hand_trading_took_is_accepted_on_its_day_before_the_exit_time_whatever_the_system_says(
+    tmp_path, capsys, changed,
+):
+    cli = Cli(tmp_path)
+    made = cli.add(**changed)
+    cli.lock.write_text("4321 run --hand-trading")
+
+    assert cli.do("took", ID, "141") == 0
+
+    assert cli.reports() == [("took", 141.0)] and cli.wing.store.signal(ID) == made
+    assert "YOUR LEVELS" in capsys.readouterr().out
+    # A real position blocks every new signal until it is reported closed.
+    cli.wing.dry_run = False
+    cli.wing.move(ist(9, 41, 30), closes=(UP, DOWN), index_price=25600.0)
+    assert cli.wing.store.owner_position_open(False)
+    assert cli.wing.cycle().reason in ("owner_position_open", "signal_open")  # an open system record blocks first
+
+
+def test_a_hand_trading_took_one_second_before_the_exit_time_is_accepted(tmp_path):
+    cli = Cli(tmp_path, ist(15, 9, 59))
+    cli.add(state="exited")
+
+    assert cli.do("took", ID, "141") == 0
 
 
 def test_a_report_is_made_at_the_time_of_the_command(tmp_path):
@@ -805,6 +924,44 @@ def test_a_stop_that_cannot_be_made_says_signals_are_not_stopped(tmp_path, capsy
     assert command.main(["stop"], deps_factory=lambda: deps) == 2
     out = capsys.readouterr().out
     assert "NOT stopped" in out and cli.phone.texts == []
+
+
+@pytest.mark.parametrize("error", [command.SetupError("set GROWW_API_KEY and GROWW_TOTP_SECRET"),
+                                   RuntimeError(f"settings broken {SECRET}")])
+def test_stop_works_when_the_settings_or_keys_cannot_load(tmp_path, monkeypatch, capsys, error):
+    def cannot_load():
+        raise error
+
+    assert command.main(["stop"], deps_factory=cannot_load) == 0
+
+    out = capsys.readouterr().out
+    assert command.KILL_FLAG_PATH.exists() and notify.msg_kill_on() in out
+    assert "not sent to your phone" in out and SECRET not in out
+
+
+def test_stop_makes_the_flag_before_the_settings_are_loaded(tmp_path):
+    seen = []
+
+    def deps():
+        seen.append(command.KILL_FLAG_PATH.exists())
+        return Cli(tmp_path).deps()
+
+    assert command.main(["stop"], deps_factory=deps) == 0
+    assert seen == [True]
+
+
+def test_a_flag_that_cannot_be_made_at_the_package_path_says_not_stopped_and_how_to_make_it(
+    tmp_path, monkeypatch, capsys,
+):
+    (tmp_path / "a-file").write_text("")
+    monkeypatch.setattr(command, "KILL_FLAG_PATH", tmp_path / "a-file" / "kill.flag")
+    asked = []
+
+    assert command.main(["stop"], deps_factory=lambda: asked.append(True)) == 2
+
+    out = capsys.readouterr().out
+    assert "NOT stopped" in out and f'New-Item -ItemType File "{tmp_path / "a-file" / "kill.flag"}"' in out
+    assert asked == []
 
 
 def test_a_resume_that_cannot_remove_the_flag_says_it_is_still_on(tmp_path, capsys):

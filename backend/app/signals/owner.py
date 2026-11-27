@@ -127,7 +127,7 @@ def _check(made: Signal, action: str, done: set[str], now: datetime) -> None:
     if action == "closed":
         # Whatever the system's own record says: it may have expired or closed a signal the owner still held.
         if "took" not in done:
-            if _no_longer_takeable(made, now):
+            if _no_longer_takeable(made, now, "took"):
                 advice = "It can no longer be reported as taken, so nothing of yours is recorded for it."
             else:
                 advice = f"If you bought it, report that first: took {signal_id} PRICE"
@@ -135,14 +135,22 @@ def _check(made: Signal, action: str, done: set[str], now: datetime) -> None:
         return
     if "took" in done:
         raise Refused(f"you already reported taking {signal_id}; report the exit with: closed {signal_id} PRICE")
-    why = _no_longer_takeable(made, now)
+    why = _no_longer_takeable(made, now, action)
     if why:
         advice = _not_followed(made) if action == "took" and not made.dry_run else ()
         raise Refused(why, *advice)
 
 
-def _no_longer_takeable(made: Signal, now: datetime) -> Optional[str]:
-    """Why it can no longer be reported as taken or skipped, or ``None``."""
+def _no_longer_takeable(made: Signal, now: datetime, action: str) -> Optional[str]:
+    """Why it can no longer be reported with ``action`` (took or skipped), or ``None``.
+
+    A hand-trading "took" is taken on the signal's day until its exit time, whatever the system's own record says:
+    the owner may hold a position the system never counted as bought, or already closed, and a real position must be
+    watched and must block new signals."""
+    if action == "took" and not made.dry_run:
+        if now >= made.time_stop:
+            return f"{made.signal_id} is past its exit time of {india_time(made.time_stop)} IST"
+        return None
     if made.state == "expired" or (made.state == "pending" and now > made.valid_until):
         return f"{made.signal_id} expired: its limit was valid until {india_time(made.valid_until)} IST"
     if made.state in ("exited", "unscored"):
@@ -177,7 +185,10 @@ def after_report(recorded: Recorded, holder: Optional[Holder], now: datetime, se
     if made.dry_run:
         return lines
     if recorded.action == "skipped":
-        return lines + ["If a buy order for it is still waiting at the broker, cancel it."]
+        return lines + [
+            "If a buy order for it is still waiting at the broker, cancel it.",
+            "If you do not hold it, cancel any stop order still waiting for it.",
+        ]
     return lines + ["Check at your broker: cancel any stop order still waiting for it, and any unfilled buy order."]
 
 

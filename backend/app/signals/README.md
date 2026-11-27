@@ -14,6 +14,10 @@ that a person can trade them by hand. **It never places, changes or cancels an o
   hibernation for that time, keep a laptop on power with the lid open, and watch out for update restarts. When the
   computer sleeps, nothing is watched.
 - Run a **dry run for a full market day**, and read it, before hand trading.
+- **Run it in Windows Terminal**, not the old console window. In the old console a mouse click starts a text
+  selection, and while text is selected nothing can be written to the window. `run` and `record` turn that off
+  (QuickEdit mode) while they work and write their lines apart from the watching, but do not select text in the run
+  window. **Copy signal ids from the message on your phone**, not from the run window.
 
 ## Setup
 
@@ -101,6 +105,11 @@ Only one `run` or `record` works at a time. Open a second PowerShell window for 
   `Get-Process -Id <PID>` shows whether it exists.
 - **Hand trading refuses** without both Telegram settings, or when the start-up test message does not arrive. Nothing
   is watching then: if you hold a position, manage it yourself.
+- **Except with a position open today.** When the test message does not arrive but a hand-trading signal of today is
+  still open, or you reported `took` on one and not `closed`, `run --hand-trading` starts anyway with a loud warning,
+  to watch it. Alerts may then not reach your phone: they are printed in the run window (an alert waiting behind one
+  that did not arrive is shown as `NOT YET SENT`) and tried again and again. No new signal is published until a test
+  message arrives.
 - **"set GROWW_API_KEY and GROWW_TOTP_SECRET"**: the keys are missing, or the command was not run from `backend`.
 
 ## A trading day
@@ -109,10 +118,11 @@ Only one `run` or `record` works at a time. Open a second PowerShell window for 
    message and "Watcher restarted" reach your phone.
 2. A `SIGNAL` arrives. Decide. The buy limit is good for 3 minutes.
 3. **If you buy:** place your own stop order with the broker at once, then report `took SIGNAL_ID PRICE` **right
-   away** (it is refused once the system has expired or closed the signal; see below). Within a minute `YOUR LEVELS`
-   arrives with the stop and target worked out from your price. Change your stop order to that stop; do not add a
-   second one. **If `YOUR LEVELS` does not arrive, nothing is watching.**
-4. **If you do not buy:** report `skipped SIGNAL_ID`.
+   away**. It is accepted on the signal's day until its exit time (15:10), whatever the system's own record says
+   (also after `EXPIRED`, or after the system's own exit). Within a minute `YOUR LEVELS` arrives with the stop and
+   target worked out from your price. Change your stop order to that stop; do not add a second one. **If
+   `YOUR LEVELS` does not arrive, nothing is watching.**
+4. **If you do not buy:** report `skipped SIGNAL_ID`. Cancel a buy order still waiting, and any stop order for it.
 5. **When you sell:** first check you still hold it, cancel your stop order, check it shows cancelled (if it shows
    filled, do **not** sell), then sell. Then report `closed SIGNAL_ID PRICE`.
 6. **Report the close as soon as you have sold.** Until you do, no new signal is published.
@@ -130,7 +140,8 @@ A refused report changes nothing and the command says why. Refused:
 - a price that is not a number above 0 (write `140.55`, without commas);
 - a price too far from the signal's limit: `took` must be from 0.5 to 1.5 times the limit, `closed` at most 10 times
   the limit. The refusal names the allowed range;
-- `took` or `skipped` after the signal expired, or after the system closed it (see below);
+- `took` of a hand-trading signal after its exit time (15:10; see below);
+- `skipped`, and `took` of a dry-run signal, after the signal expired or after the system closed it;
 - `took` twice, `skipped` after `took`, or anything after `closed` or `skipped`;
 - `closed` without `took`.
 
@@ -141,13 +152,15 @@ of its signal. `status` and the start of `run` name any position still open.
 There is no way to correct a report. A mistake inside the allowed range is recorded as typed, so check the id and the
 price before pressing Enter.
 
-### `took` is refused once the system has expired or closed the signal
+### `took` is accepted until the exit time, then refused
 
-This happens when the buy limit ended and the system did not count the signal as bought, or when the system's own
-record already reached its target, stop, index level or exit time before your report. It can happen within seconds of
-a signal.
+On the signal's day, until its exit time, `took` is accepted whatever the system's own record says: also when the buy
+limit ended and the system did not count the signal as bought, and when the system's own record already reached its
+target, stop or index level. Your position is then watched from your price and blocks new signals like any other.
 
-**If you bought it anyway, nothing watches that position.** No levels and no further alerts come for it, it does not
+After the exit time (15:10) `took` is refused, as no time is left to watch it.
+
+**If you bought it and `took` was refused, nothing watches that position.** No levels and no further alerts come for it, it does not
 block the next signal, and the daily loss stop does not see your prices. `closed` is refused too, as there is no
 `took` to close. What you must do:
 
@@ -172,7 +185,7 @@ there is nothing to clear.
 | Message starts with | Meaning | What to do |
 |---|---|---|
 | `SIGNAL ... published` | A new signal: contract, limit, stop, target, exit time, index level. | If you take it, buy at the limit or better before it ends, place your stop order, report `took`. Otherwise report `skipped`. |
-| `EXPIRED` | The limit ended and the system did not count it as bought. | Cancel an unfilled buy order. If yours filled and you had not reported `took`, the system is **not** watching it and `took` is now refused: see "`took` is refused" above. |
+| `EXPIRED` | The limit ended and the system did not count it as bought. | Cancel an unfilled buy order. If yours filled and you had not reported `took`, the system is **not** watching it: report `took` now (accepted until 15:10) and it is watched. |
 | `LIMIT ENDED` | The limit ended; the system counted it as bought. | Cancel an unfilled buy order. If the message asks for a stop order (no exit alert came yet) and you still hold the option, make sure one stop order is waiting, and report `took`. |
 | `YOUR LEVELS` | Stop and target from the price you reported. | Set your stop order to that stop. |
 | `TARGET reached` | The bid reached the target. | Cancel the stop order, check it shows cancelled, sell. Report `closed`. |
@@ -180,7 +193,7 @@ there is nothing to clear.
 | `INDEX LEVEL broken` | NIFTY passed the level that proves the signal wrong. | Cancel the stop order, check, sell. Report `closed`. |
 | `TIME WARNING` (15:00) | Still open. | Close it by 15:10. Keep the stop order until the moment you sell. |
 | `TIME EXIT` (15:10) | The exit time has come. | Cancel the stop order, check, sell. Report `closed`. |
-| `DATA LOST` | No usable option price for 30 seconds. | **Manage the position yourself** and check your stop order. |
+| `DATA LOST` | No usable option price for 30 seconds. A quote whose option has not traded for 2 minutes (`stale_seconds`) is not usable: no fill and no exit is judged on it. | **Manage the position yourself** and check your stop order. |
 | `DATA BACK` | The price is watched again. Moves in the gap were not seen. | Check the price now. |
 | `INDEX DATA LOST` | NIFTY is missing or frozen: the index level is not judged. | Watch NIFTY yourself. Stop and target are still watched. |
 | `INDEX DATA BACK` | The index level is watched again. | Check NIFTY now. |
@@ -196,12 +209,14 @@ After `skipped` or `closed`, no new alert about that signal is made.
 
 | Line | Meaning |
 |---|---|
-| `no trade: <reason>` | This minute produced no signal. A repeated reason is printed once. |
+| `no trade: <reason>` | This minute produced no signal. A repeated line is printed once. When the market data had errors, the first is shown after it, as `(first error: ...)`. |
+| `no trade: index_frozen` | NIFTY's value did not change since the last minute while options traded: the index is stuck, and no signal is made from it. |
 | `Blocked, do not buy: <reason>` | A signal that was held back. Do not trade it. |
 | `!!! ALERT NOT DELIVERED ...` | Your phone did not get that message. Read it on the console. It is tried again. |
+| `!!! NOT YET SENT ...` | An alert waiting behind one that did not arrive. Read it here; it is sent once the one before it arrives. |
 | `trying your phone again` | A signal is being re-sent; it is the same signal, not a second one. |
-| `alert not sent, out of date` | It was too old to send (a signal after its limit ended). |
-| `Not delivered: ...` | Still unsent when `run` ended. It is tried again at the next start in the same mode. |
+| `alert not sent, out of date` | It was too old to send: a signal after its limit ended, or any alert about a signal after the close (15:30) of that signal's day. An exit or sell alert is never sent the next day. |
+| `Not delivered: ...` | Still unsent when `run` ended. It is tried again at the next start in the same mode, unless it is out of date by then. |
 | `watch failed`, `cycle failed`, `alert sending failed` | Something went wrong in that step. If it repeats, treat open positions as unwatched. |
 | `no price step ...` | Your levels use the usual NIFTY option price step of 0.05. |
 
@@ -222,9 +237,11 @@ only for its own mode. Whatever an earlier day left open is closed in the record
 
 ## Stopping
 
-- `python -m app.signals stop` stops new signals. Open positions are still watched while `run` is going.
-- If the command cannot run, create an empty file `data/signals/kill.flag` by hand: it has the same effect, without
-  the phone message.
+- `python -m app.signals stop` stops new signals. Open positions are still watched while `run` is going. It makes the
+  kill flag first, even when the settings or keys cannot be loaded, and only then tries to tell your phone. If it
+  says `NOT stopped`, the flag could not be made.
+- To make the flag by hand, in PowerShell in the `backend` folder: `New-Item -ItemType File data\signals\kill.flag`.
+  It has the same effect, without the phone message.
 - Ctrl+C in the run window stops everything, **including the watching**.
 
 ## Files
@@ -233,7 +250,7 @@ Paths are under `backend`.
 
 | Path | What it holds |
 |---|---|
-| `data/signals/signals.db` (with `-wal` and `-shm` files) | Every decision, signal, report and alert. |
+| `data/signals/signals.db` (with `-wal` and `-shm` files) | Every decision, signal, report and alert, and the quote and index each of the system's own fills and exits was judged on. |
 | `data/signals/snapshots.db` | The market snapshots. |
 | `data/signals/kill.flag` | Present while the kill switch is on. |
 | `data/signals/run.lock` | Present while `run` or `record` works. |

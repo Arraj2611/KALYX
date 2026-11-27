@@ -466,10 +466,22 @@ def test_each_send_answers_for_its_own_message_when_another_thread_sends_meanwhi
         if wanted in text and not others:
             others.append(None)
             others[0] = alerts.send("two")  # comes in while "one" is being sent
-    service = FakeService(*((first, second) if not first else (second, first)))
+    service = FakeService(first, second)  # "one" is delivered before it is printed
     alerts = Notifier(service, out=out, dry_run=False)
 
     assert (alerts.send("one"), others) == (first, [second])
+
+
+@pytest.mark.parametrize("arrives", [True, False])
+def test_a_message_reaches_the_phone_before_it_is_printed(arrives):
+    # A console that blocks (a text selection in a Windows console) must not keep a message from the phone.
+    service = FakeService(arrives)
+    seen_when_printed = []
+    alerts = Notifier(service, out=lambda text: seen_when_printed.append(list(service.sent)), dry_run=False)
+
+    assert alerts.send("hello") is arrives
+
+    assert seen_when_printed[0] == ["hello"]
 
 
 def test_the_console_is_the_default_output(capsys):

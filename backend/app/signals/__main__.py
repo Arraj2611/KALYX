@@ -12,15 +12,17 @@ from __future__ import annotations
 import argparse
 import sys
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Callable, Mapping, Optional, Sequence
+from typing import Callable, Iterator, Mapping, Optional, Sequence
 from zoneinfo import ZoneInfo
 
 from app.alerts.factory import build_alert_service
 from app.alerts.telegram import TelegramAlertService
 from app.markets.calendar import SESSIONS, MarketCalendar, load_holidays
+from app.signals.console import Console, quick_edit_off
 from app.signals.cycle import CycleDeps, Decision, kill_is_on, run_cycle
 from app.signals.groww_data import GrowwData
 from app.signals.lock import DRY_RUN_RUN, HAND_TRADING_RUN, RECORD, LockHeld, lock_holder, run_lock
@@ -46,6 +48,7 @@ _IST = ZoneInfo("Asia/Kolkata")
 _LONGEST_WAIT_SECONDS = 60.0  # before the open the clock is looked at this often, so a computer that slept recovers
 _SHOWN_ERROR_LENGTH = 200  # of the first error, on a snapshot's line
 _FLUSH_SECONDS = 10.0  # on the way out, the longest wait for alerts still being sent
+_CONSOLE_WAIT_SECONDS = 10.0  # on the way out, the longest wait for lines not yet written to a blocked console
 _TELEGRAM_SETTINGS = "set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in backend/.env and run from backend/"
 _DRY_RUN_BANNER = (
     f"=== {DRY_RUN} ===",
@@ -56,6 +59,12 @@ _HAND_TRADING_BANNER = (
     "After you buy, place your own stop order with the broker at the signal's stop price. This system never places "
     "an order, and its alerts can be late or missed: your stop order is the protection.",
     "Signals are UNPROVEN. You can lose money. This is not financial advice.",
+)
+_NO_PHONE_WARNING = (
+    "!!! WARNING: the start-up test message did not reach Telegram. ALERTS MAY NOT REACH YOUR PHONE. !!!",
+    "!!! A hand-trading position is open, so watching starts anyway: every alert is printed here and tried on your "
+    "phone again and again. Keep this window in view and check your stop order at the broker. !!!",
+    "!!! No new signal is published until a test message arrives (alerts_unavailable). !!!",
 )
 
 
@@ -140,9 +149,10 @@ def _each_cycle_while_open(
             deps.sleep(min((opens - started).total_seconds(), _LONGEST_WAIT_SECONDS))
             continue
         one_cycle()
-        due = started + timedelta(seconds=deps.settings.cycle_seconds)
+        # Never longer than a cycle: a clock set back must not hold up the next one.
+        due = min(started, deps.clock()) + timedelta(seconds=deps.settings.cycle_seconds)
         if between is None:
-            deps.sleep(max(0.0, (due - deps.clock()).total_seconds()))
+            deps.sleep(min(float(deps.settings.cycle_seconds), max(0.0, (due - deps.clock()).total_seconds())))
         else:
             between(due)
 
@@ -188,6 +198,8 @@ def run(deps: Deps, *, hand_trading: bool = False) -> int:
     every few seconds. Without ``hand_trading`` it is a dry run: alerts are printed and never sent, and every one
     says not to trade. With it, alerts go to the phone for the owner to trade by hand; it starts only when both
     Telegram settings are there and a test message arrives, and each signal is published only after another one has.
+    When that first test message does not arrive but a hand-trading position of today is open, it starts anyway with
+    a loud warning, to watch that position; new signals stay blocked until a test message arrives.
 
     The watcher starts by closing what an earlier day left open and saying what it watches; after the close it
     closes what is left. Whatever goes wrong in it is said in one line and watching goes on. On the way out, alerts
@@ -205,24 +217,36 @@ def _run_alone(deps: Deps, hand_trading: bool) -> int:
     dry_run = not hand_trading
     notifier = Notifier(None if dry_run else deps.alerts, out=_PrintsSignalsOnce(), dry_run=dry_run)
     if hand_trading and not notifier.ping():
-        _say("Cannot start hand trading: the start-up test message did not reach Telegram. Check both Telegram "
-             "settings and your connection, then try: python -m app.signals test-alert")
-        _say("Nothing is watching: if you hold a position, check your stop order at the broker.")
-        return 2
+        if not _hand_trading_position_open(deps):
+            _say("Cannot start hand trading: the start-up test message did not reach Telegram. Check both Telegram "
+                 "settings and your connection, then try: python -m app.signals test-alert")
+            _say("Nothing is watching: if you hold a position, check your stop order at the broker.")
+            return 2
+        for line in _NO_PHONE_WARNING:
+            _say(line)
     for line in _HAND_TRADING_BANNER if hand_trading else _DRY_RUN_BANNER:
         _say(line)
     if kill_is_on(deps.kill_flag):
         _say("Kill switch is on: no new signal will be published until: python -m app.signals resume")
     if hand_trading:
         _remind_of_positions(deps)
-    cycle = CycleDeps(
-        data=deps.data, events=deps.events, store=deps.store, calendar=MarketCalendar(dict(deps.holidays)),
-        clock=deps.clock, settings=deps.settings, kill_flag=deps.kill_flag, alerts_ok=notifier.ping, dry_run=dry_run,
-    )
     printer = _DecisionPrinter()
     watcher = Watcher(
         deps.data, deps.store, notifier, deps.clock, deps.settings,
         dry_run=dry_run, background=deps.alerts_in_background, out=_say,
+    )
+
+    def alerts_ok() -> bool:
+        """The test message right before publishing. When it arrives, what waits is sent at once: a signal must not
+        wait out the retry wait left from earlier failures."""
+        arrived = notifier.ping()
+        if arrived:
+            watcher.alerts_arrived()
+        return arrived
+
+    cycle = CycleDeps(
+        data=deps.data, events=deps.events, store=deps.store, calendar=MarketCalendar(dict(deps.holidays)),
+        clock=deps.clock, settings=deps.settings, kill_flag=deps.kill_flag, alerts_ok=alerts_ok, dry_run=dry_run,
     )
 
     def watch(step: Callable[[], None]) -> None:
@@ -239,9 +263,12 @@ def _run_alone(deps: Deps, hand_trading: bool) -> int:
             _say(f"{india_time(deps.clock())}  cycle failed: {type(error).__name__}")
 
     def watch_until(due: datetime) -> None:
-        """At once, then every few seconds while anything is open; otherwise straight to the next cycle."""
+        """At once, then every few seconds while anything is open; otherwise straight to the next cycle. Never
+        longer than a cycle, also when the clock is set back meanwhile."""
+        cycle_length = timedelta(seconds=deps.settings.cycle_seconds)
         while True:
             watch(watcher.tick)
+            due = min(due, deps.clock() + cycle_length)
             left = (due - deps.clock()).total_seconds()
             if left <= 0:
                 return
@@ -266,6 +293,23 @@ def _run_alone(deps: Deps, hand_trading: bool) -> int:
             _say("Nothing is watching now. If you hold a position, check your stop order at the broker.")
 
 
+def _hand_trading_position_open(deps: Deps) -> bool:
+    """Whether today holds a hand-trading position that a run would watch: a published signal still open in the
+    system's record, or one the owner reported taking and has not reported closing."""
+    today = deps.clock().astimezone(_IST).date()
+
+    def of_today(made) -> bool:
+        return made is not None and made.created_at.astimezone(_IST).date() == today
+
+    try:
+        if any(made.kind == "published" and of_today(made) for made in deps.store.open_signals(False)):
+            return True
+        return any(of_today(deps.store.signal(held.signal_id)) for held in deps.store.open_positions(False))
+    except Exception as error:  # when it cannot be read, assume one is open: watching is the safer side
+        _say(f"Open positions could not be read: {type(error).__name__}")
+        return True
+
+
 def _remind_of_positions(deps: Deps) -> None:
     try:
         for line in position_reminders(deps.store, deps.clock(), dry_run=False):
@@ -275,9 +319,10 @@ def _remind_of_positions(deps: Deps) -> None:
 
 
 def _alone(deps: Deps, doing: str, work: Callable[[], int]) -> int:
-    """``work`` while holding the lock; refused when another process holds it."""
+    """``work`` while holding the lock; refused when another process holds it. Meanwhile the console cannot hold up
+    the work: QuickEdit is off and lines are written by a thread of their own."""
     try:
-        with run_lock(deps.run_lock, doing):
+        with run_lock(deps.run_lock, doing), _console_apart():
             return work()
     except LockHeld as held:
         who = held.holder
@@ -289,19 +334,24 @@ def _alone(deps: Deps, doing: str, work: Callable[[], int]) -> int:
 
 class _DecisionPrinter:
     """Prints each signal that is not published, and each "no trade" that differs from the line before it. A
-    published signal is the watcher's first alert, and its notifier prints it."""
+    published signal is the watcher's first alert, and its notifier prints it. A "no trade" whose snapshot had errors
+    shows the first, so that why data is missing is seen without opening the database."""
 
     def __init__(self) -> None:
-        self._last_no_trade: Optional[str] = None  # the reason, while nothing else has been printed since
+        self._last_no_trade: Optional[str] = None  # what was said, while nothing else has been printed since
 
     def show(self, decision: Decision) -> None:
         if decision.signal is not None:
             if decision.signal.kind != "published":
                 _say(signal_text(decision.signal, decision.reason))
             self._last_no_trade = None
-        elif not decision.recorded or decision.reason != self._last_no_trade:
-            _say(f"{india_time(decision.at)}  no trade: {decision.reason}")
-            self._last_no_trade = decision.reason if decision.recorded else None
+            return
+        said = decision.reason
+        if decision.first_error and not said.startswith("cycle_failed"):  # a failure already says its own error
+            said += f"  (first error: {_one_line(decision.first_error)[:_SHOWN_ERROR_LENGTH]})"
+        if not decision.recorded or said != self._last_no_trade:
+            _say(f"{india_time(decision.at)}  no trade: {said}")
+            self._last_no_trade = said if decision.recorded else None
 
 
 class _PrintsSignalsOnce:
@@ -325,7 +375,32 @@ def _one_line(text: str) -> str:
     return " ".join(text.split())
 
 
+_console: Optional[Console] = None  # while run or record works: lines are handed to it and the work goes on
+
+
+@contextmanager
+def _console_apart() -> Iterator[None]:
+    """QuickEdit off and lines written on their own thread while inside; on the way out what is left is written,
+    waiting a bounded time for a console that is blocked."""
+    global _console
+    with quick_edit_off():
+        _console = Console(_print)
+        try:
+            yield
+        finally:
+            console, _console = _console, None
+            console.close(_CONSOLE_WAIT_SECONDS)
+
+
 def _say(text: str) -> None:
+    console = _console
+    if console is None:
+        _print(text)
+    else:
+        console.say(text)
+
+
+def _print(text: str) -> None:
     print(text, flush=True)  # at once, also when the output goes to a file
 
 
@@ -350,14 +425,36 @@ def status(deps: Deps) -> int:
     return 0
 
 
+def _make_kill_flag(flag: Path) -> bool:
+    """Whether the kill flag is there; when it cannot be made, says NOT stopped and how to make it by hand."""
+    try:
+        flag.parent.mkdir(parents=True, exist_ok=True)
+        flag.touch()
+        return True
+    except OSError as error:
+        _say(f"NOT stopped: the kill flag {flag} could not be made ({type(error).__name__}). Make it by hand in "
+             f'PowerShell: New-Item -ItemType File "{flag}"   or close the run window to stop signals.')
+        return False
+
+
+def _stop_first(deps_factory: Callable[[], Deps]) -> int:
+    """``stop`` before anything can fail: the kill flag is made at the package's own path first, then the settings
+    and keys are loaded only to tell the phone. The stop stands whether or not they load."""
+    if not _make_kill_flag(KILL_FLAG_PATH):
+        return 2
+    try:
+        deps = deps_factory()
+    except Exception as error:  # a SetupError's text names no value; any other's could, so only its type
+        why = str(error) if isinstance(error, SetupError) else type(error).__name__
+        _say(msg_kill_on())
+        _say(f"This was not sent to your phone: the settings could not be loaded ({why}).")
+        return 0
+    return stop(deps)
+
+
 def stop(deps: Deps) -> int:
     """Make the kill flag, then tell the phone. The stop stands whether or not the message arrives."""
-    try:
-        deps.kill_flag.parent.mkdir(parents=True, exist_ok=True)
-        deps.kill_flag.touch()
-    except OSError as error:
-        _say(f"NOT stopped: the kill flag {deps.kill_flag} could not be made ({type(error).__name__}). "
-             "Close the run window to stop signals.")
+    if not _make_kill_flag(deps.kill_flag):
         return 2
     if deps.alerts is None:
         _say(msg_kill_on())
@@ -432,6 +529,12 @@ def main(argv: Optional[Sequence[str]] = None, *, deps_factory: Callable[[], Dep
                                  help="send alerts to your phone so that you can trade them by hand, with real money")
     arguments = parser.parse_args(argv)
     try:
+        if arguments.command == "stop":
+            try:
+                return _stop_first(deps_factory)
+            except Exception as error:  # only its type
+                _say(f"stop failed: {type(error).__name__}.")
+                return 2
         try:
             deps = deps_factory()
         except SetupError as error:

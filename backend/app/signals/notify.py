@@ -1,8 +1,8 @@
 """What the owner is told, and how it reaches them. A person trades by hand from these texts.
 
 The ``msg_`` functions only write text: times are India time, the characters are plain ASCII for a Windows
-console, and a text about a dry-run signal starts by saying not to trade it. ``Notifier`` prints a text and sends it
-to the phone.
+console, and a text about a dry-run signal starts by saying not to trade it. ``Notifier`` sends a text to the phone,
+then prints it.
 """
 
 from __future__ import annotations
@@ -41,7 +41,7 @@ _TEST_MESSAGE = "KALYX signal wing: test message. Alerts reach this chat."
 
 
 class Notifier:
-    """Prints every message and sends it to Telegram; a dry run only prints. ``healthy`` is false while the last
+    """Sends every message to Telegram, then prints it; a dry run only prints. ``healthy`` is false while the last
     message did not arrive, and from the start when a live run has no Telegram. Two threads may send at once: each
     is answered for its own message."""
 
@@ -55,14 +55,15 @@ class Notifier:
 
     def send(self, text: str) -> bool:
         """Whether the message got where it was meant to go. Never raises. A live send waits for the delivery and
-        its retries."""
+        its retries. It is sent to the phone before it is printed: a console that blocks (a text selection in a
+        Windows console stops every write) must not keep it from the phone."""
         if self._dry_run:
             self._print(_marked(text))
             return True
-        self._print(text)
         problem = self._deliver(text)
         delivered = problem is None  # the answer is this message's own: ``healthy`` is shared between threads
         self.healthy = delivered
+        self._print(text)
         if not delivered:
             self._print(f"!!! ALERT NOT DELIVERED to your phone: {problem}. Read it here on the console. !!!")
         return delivered

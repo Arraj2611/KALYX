@@ -69,10 +69,16 @@ def quote(symbol: str, at: datetime, **changed) -> Quote:
     return Quote(**values)
 
 
+def live_index(at: datetime) -> float:
+    """A live index moves between cycles: 25690 in even minutes, 25690.05 in odd ones. One that stays exactly the
+    same while options trade is stuck."""
+    return INDEX + (0.05 if at.astimezone(IST).minute % 2 else 0.0)
+
+
 def market(at: datetime = BREAKOUT, closes=(UP,), cls=FakeData, **changed) -> FakeData:
     values = dict(
         contracts=[Contract(CALL, "CE", 25800.0, EXPIRY, 65, 0.05), Contract(PUT, "PE", 25600.0, EXPIRY, 65, 0.05)],
-        index_price=INDEX,
+        index_price=live_index(at),
         candles=candles(*closes),
         strikes={EXPIRY: CHAIN},
         greeks={EXPIRY: {}},
@@ -782,9 +788,10 @@ def test_replaying_stored_snapshots_gives_the_same_decisions(tmp_path):
     (tmp_path / "live").mkdir()
     (tmp_path / "replay").mkdir()
     live = Wing(tmp_path / "live", at=ist(9, 21))
-    moments = [
-        (ist(9, 21), (), INDEX), (ist(9, 31, 30), (), INDEX), (BREAKOUT, (UP,), INDEX),
-        (ist(9, 37, 30), (UP,), INDEX), (ist(9, 41, 30), (UP, DOWN), 25600.0), (ist(9, 55), (UP, DOWN), INDEX),
+    moments = [  # at 09:37:30 the index has not moved since 09:36:30 while the options traded: it is stuck
+        (ist(9, 21), (), live_index(ist(9, 21))), (ist(9, 31, 30), (), live_index(ist(9, 31))),
+        (BREAKOUT, (UP,), live_index(BREAKOUT)), (ist(9, 37, 30), (UP,), live_index(BREAKOUT)),
+        (ist(9, 41, 30), (UP, DOWN), 25600.0), (ist(9, 55), (UP, DOWN), INDEX),
     ]
     first = []
     for at, closes, index in moments:
@@ -803,7 +810,68 @@ def test_replaying_stored_snapshots_gives_the_same_decisions(tmp_path):
     assert [seen(d) for d in second] == [seen(d) for d in first]
     assert [d.at for d in second] == [d.at for d in first]
     assert [d.status for d in first] == ["no_trade", "no_trade", "published", "no_trade", "blocked", "no_trade"]
+    assert first[3].reason == second[3].reason == "index_frozen"
     assert first[2].at == BREAKOUT + timedelta(seconds=4)  # the snapshot was taken once both quotes were in
+
+
+# --- a stuck index ------------------------------------------------------------------------------------------------
+
+
+def two_cycles(tmp_path, second_index, second_traded=None, second_at=ist(9, 37, 30)):
+    """A cycle at 09:36:30 (a breakout, published), then one at ``second_at`` with the index and trade time given."""
+    wing = Wing(tmp_path)
+    wing.cycle()
+    wing.move(second_at, closes=(UP, DOWN), index_price=second_index)
+    if second_traded is not None:
+        wing.data.quotes = {s: quote(s, second_at, last_trade_time=second_traded) for s in (CALL, PUT)}
+    return wing
+
+
+def test_an_index_unchanged_while_options_traded_publishes_nothing(tmp_path):
+    wing = two_cycles(tmp_path, INDEX)
+
+    decision = wing.cycle()
+
+    assert (decision.status, decision.reason, decision.signal) == ("no_trade", "index_frozen", None)
+    assert len(wing.signals()) == 2  # only the first cycle's
+
+
+def test_an_index_unchanged_while_options_did_not_trade_either_is_a_quiet_market(tmp_path):
+    wing = two_cycles(tmp_path, INDEX, second_traded=BREAKOUT - timedelta(seconds=5))  # as in the first snapshot
+
+    assert wing.cycle().reason != "index_frozen"
+
+
+def test_an_index_that_moved_is_not_frozen(tmp_path):
+    wing = two_cycles(tmp_path, INDEX + 0.05)
+
+    assert wing.cycle().reason != "index_frozen"
+
+
+def test_a_snapshot_of_an_earlier_day_is_not_compared(tmp_path):
+    yesterday = ist(15, 29, day=26)
+    wing = Wing(tmp_path, market(yesterday, closes=(), index_price=INDEX), at=yesterday)
+    wing.cycle()
+    wing.move(BREAKOUT, index_price=INDEX)
+
+    assert wing.cycle().status == "published"
+
+
+def test_a_replay_of_a_stuck_index_decides_the_same(tmp_path):
+    (tmp_path / "live").mkdir()
+    (tmp_path / "replay").mkdir()
+    live = two_cycles(tmp_path / "live", INDEX)
+    live.cycle()
+    again = Wing(tmp_path / "replay")
+
+    decisions = []
+    for record in live.decisions():
+        snap = load_snapshot(live.events, record.snapshot_key)
+        again.clock.set(snap.taken_at)
+        again.data = replayed(snap)
+        decisions.append(again.cycle().reason)
+
+    assert decisions == [record.reason for record in live.decisions()] and decisions[1] == "index_frozen"
 
 
 # --- the run command ----------------------------------------------------------------------------------------------
@@ -907,7 +975,8 @@ def test_identical_no_trade_lines_are_printed_once(tmp_path, capsys):
 
     assert capsys.readouterr().out.splitlines() == RESTARTED + [
         "15:23:00  no trade: outside_entry_hours",
-        "15:26:00  no trade: index_missing, no_quotes",
+        # Why data is missing is shown with the reason, without opening the database.
+        "15:26:00  no trade: index_missing, no_quotes  (first error: index price: none given)",
         "15:28:00  no trade: outside_entry_hours",
         "NSE is closed for 2026-11-27: the dry run has ended.",
     ]
@@ -930,8 +999,8 @@ def test_a_signal_between_two_equal_no_trade_lines_lets_both_show(tmp_path, caps
     assert dry.run() == 130
 
     lines = capsys.readouterr().out.splitlines()
-    assert [line for line in lines if "no trade" in line] == [
-        "09:36:30  no trade: no_quotes", "09:39:30  no trade: no_quotes"]
+    no_quotes = "no trade: no_quotes  (first error: NIFTY26D0125600PE: quote NIFTY26D0125600PE: none given)"
+    assert [line for line in lines if "no trade" in line] == [f"09:36:30  {no_quotes}", f"09:39:30  {no_quotes}"]
     assert sum(line.startswith("SIGNAL") for line in lines) == 1
 
 
@@ -1007,6 +1076,50 @@ def test_run_watches_an_open_signal_every_few_seconds_between_cycles_and_prints_
     (made, pair) = dry.wing.signals()
     assert (made.state, made.exit_reason, made.exit_price) == ("exited", "stop", 91.0)
     assert pair.paired_with == made.signal_id
+
+
+@pytest.mark.parametrize("command_name", ["run", "record"])
+def test_a_clock_set_back_never_makes_the_wait_between_cycles_longer_than_a_cycle(tmp_path, monkeypatch, command_name):
+    dry = Dry(tmp_path, ist(15, 27), quiet)
+    real, back = dry.clock, []
+    dry.clock = lambda: real() - (timedelta(hours=1) if back else timedelta(0))
+
+    def take_and_set_back(*args, **kwargs):
+        back.append(True)  # the computer's clock is corrected by an hour during the first cycle
+        raise DataError("no data")
+
+    monkeypatch.setattr(command, "take_snapshot", take_and_set_back)
+    monkeypatch.setattr(cycle_module, "take_snapshot", take_and_set_back)
+
+    def sleep(seconds):
+        dry.slept.append(seconds)
+        if len(dry.slept) >= 5:
+            raise KeyboardInterrupt
+        real.advance(timedelta(seconds=seconds))
+
+    dry.sleep = sleep
+
+    assert command.main([command_name], deps_factory=dry.deps) == 130
+
+    assert dry.slept and max(dry.slept) <= SETTINGS.cycle_seconds
+
+
+def test_the_first_error_shown_with_a_no_trade_is_one_line_of_about_200_characters(tmp_path, capsys):
+    long_error = "index price: " + "word\n" * 100
+
+    def data_at(now):
+        data = market(now, closes=(QUIET,))
+        data.index_price = raising(DataError(long_error))
+        return data
+
+    dry = Dry(tmp_path, ist(15, 29), data_at)
+
+    assert dry.run() == 0
+
+    (line,) = [line for line in capsys.readouterr().out.splitlines() if "no trade" in line]
+    shown = line.split("(first error: ", 1)[1]
+    assert line.startswith("15:29:00  no trade: index_missing, no_quotes  (first error: index price: word word")
+    assert len(shown) == 201 and shown.endswith(")")
 
 
 def test_a_watcher_failure_is_one_line_and_watching_goes_on(tmp_path, monkeypatch, capsys):
