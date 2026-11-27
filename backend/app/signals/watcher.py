@@ -6,10 +6,13 @@ the price they reported paying, with their own stop and target. Alerts go only t
 on the owner's track once they reported taking it, else on the system's track; a report of skipping or closing ends
 them. Blocked and baseline signals are followed by the same rules without a word.
 
-A price is never invented: without a bid there is no exit. Without a known index (missing, or frozen while options
+A price is never invented: without a bid there is no exit, and a quote whose option has not traded within the stale
+time (or with no trade time) has neither bid nor ask. Without a known index (missing, or frozen while options
 trade) the index level is not judged, but stop and target still are. Each outage of the option's price, and each
 of the index, is said when it starts and when it ends.
-Each change to a signal is written together with the alerts that tell of it, so neither is kept without the other.
+Each change to a signal is written together with the alerts that tell of it, so neither is kept without the other,
+and a system fill or exit with the quote and index it was judged on. An alert about a signal is not sent after the
+close of the signal's day.
 Alerts are sent by an ``AlertSender``; in the background it never holds up the watching. Only the watcher uses the
 market data client.
 
@@ -29,7 +32,7 @@ from zoneinfo import ZoneInfo
 from app.signals import notify
 from app.signals.models import Clock, DataError, MarketData, Quote
 from app.signals.settings import SignalSettings
-from app.signals.store import Alert, Outgoing, Signal, SignalStore
+from app.signals.store import Alert, MarketSeen, Outgoing, Signal, SignalStore
 
 _IST = ZoneInfo("Asia/Kolkata")
 _OPEN = ("pending", "filled")
@@ -67,6 +70,7 @@ class AlertSender:
         self._next_try: Optional[datetime] = None
         # The first alert (on a start, the restart announcement) is the first real test; a ping only follows it.
         self._next_ping: Optional[datetime] = clock() + timedelta(seconds=_PING_SECONDS)
+        self._shown: set[int] = set()  # alerts shown on the console while held back behind a failed one
         self._wake = threading.Event()
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -76,6 +80,14 @@ class AlertSender:
 
     def alerts_ok(self) -> bool:
         return self._ok is True
+
+    def arrived(self) -> None:
+        """A message just reached the phone (a test message sent elsewhere): the wait after earlier failures is over,
+        so what waits, such as a signal about to be published, goes at once."""
+        self._ok = True
+        self._failures = 0
+        self._next_try = None
+        self.wake()
 
     def wake(self) -> None:
         """New alerts are waiting: in the background, look now; otherwise send them before returning."""
@@ -122,11 +134,12 @@ class AlertSender:
                 self._next_ping = self._clock() + timedelta(seconds=_PING_SECONDS)
             return
         if not now_or_never and self._next_try is not None and now < self._next_try:
+            self._show_held_back(waiting[1:], now)  # the first is the one that did not arrive, already shown
             return
-        for alert in waiting:
+        for position, alert in enumerate(waiting):
             if self._stop.is_set() and not now_or_never:
                 return
-            if alert.stale_after is not None and now > alert.stale_after:
+            if _out_of_date(alert, now):
                 self._store.drop_alert(alert.id, now)
                 self._say(f"{notify.india_time(now)}  alert not sent, out of date: {alert.kind} {alert.signal_id}")
                 continue
@@ -138,15 +151,33 @@ class AlertSender:
                 wait = _RETRY_SECONDS[min(self._failures, len(_RETRY_SECONDS)) - 1]
                 self._next_try = self._clock() + timedelta(seconds=wait)
                 self._next_ping = self._next_try
+                self._show_held_back(waiting[position + 1:], now)
                 return
         self._failures = 0
         self._next_try = None
+
+    def _show_held_back(self, later: Sequence[Alert], now: datetime) -> None:
+        """Alerts waiting behind one that did not arrive are not tried, so that none overtakes it; while the phone
+        cannot be reached, each is shown on the console once, so that the console still has every alert."""
+        for alert in later:
+            if alert.id in self._shown or _out_of_date(alert, now):
+                continue
+            self._shown.add(alert.id)
+            self._say(f"!!! NOT YET SENT to your phone (waiting behind an alert that did not arrive):\n"
+                      f"{_with_lateness(alert, now)}")
 
     def _say(self, text: str) -> None:
         try:
             self._out(text)
         except Exception:  # a console that fails must not stop the sending
             pass
+
+
+def _out_of_date(alert: Alert, now: datetime) -> bool:
+    """Past its stale time, or about a signal and made on an earlier day: what it asked for was for that day."""
+    if alert.stale_after is not None and now > alert.stale_after:
+        return True
+    return bool(alert.signal_id) and _day(alert.at) < _day(now)
 
 
 def _with_lateness(alert: Alert, now: datetime) -> str:
@@ -207,6 +238,10 @@ class Watcher:
     def alerts_ok(self) -> bool:
         """Whether the last real attempt to deliver an alert arrived."""
         return self._sender.alerts_ok()
+
+    def alerts_arrived(self) -> None:
+        """A test message sent elsewhere arrived: send what waits now, without the wait after earlier failures."""
+        self._sender.arrived()
 
     def close(self, wait_seconds: float) -> list[str]:
         """Stop sending, after one more try bounded by ``wait_seconds``; a line for each alert not delivered."""
@@ -313,15 +348,23 @@ class Watcher:
 
     def _follow(self, f: _Followed, market: _Market) -> _Followed:
         made, track, now = f.signal, f.track, market.now
-        quote = market.quotes.get(made.symbol)
+        raw = market.quotes.get(made.symbol)
+        quote = raw if self._fresh(raw, now) else None  # a frozen quote has no bid and no ask
         bid = None if quote is None else quote.bid
         sent = self._store.alert_kinds(made.signal_id, track) if track else set()
         alerts: list[Outgoing] = []
+        closes = self._at(made, self._settings.close_at)
 
         def say(kind: str, text: str, stale_after: Optional[datetime] = None) -> None:
+            # Not sent after the close of the signal's day: what it asks for was for that day.
             if track and kind not in sent:
                 sent.add(kind)
-                alerts.append(self._outgoing(made.signal_id, track, kind, text, now, stale_after))
+                alerts.append(self._outgoing(made.signal_id, track, kind, text, now,
+                                             closes if stale_after is None else min(stale_after, closes)))
+
+        def seen(event: str) -> MarketSeen:
+            return MarketSeen(event, now, *((None,) * 4 if raw is None else (
+                raw.received_at, raw.last_trade_time, raw.bid, raw.ask)), market.index)
 
         system = f.mode == "system"
         if system and made.state == "pending" and now <= made.valid_until:
@@ -336,11 +379,11 @@ class Watcher:
             if (ask is not None and ask <= made.limit and now <= made.valid_until
                     and quote.received_at <= made.valid_until):
                 changed = dict(state="filled", fill_price=ask)
+                made = self._save(made, changed, alerts, seen("fill"))
             elif now > made.valid_until:
                 changed = dict(state="expired")
                 if system:
                     say("expired", notify.msg_expired(made))
-            if changed:
                 made = self._save(made, changed, alerts)
         if made.state == "filled":
             reason = None if bid is None else self._exit_reason(made, made.stop, made.target, bid, market.index)
@@ -349,12 +392,11 @@ class Watcher:
             if system:
                 self._time_and_exit_alerts(made, reason, bid, market, sent, say, level=None, system_fill=True)
             if reason is not None:
-                changed = dict(state="exited", exit_price=bid, exit_reason=reason)
-            elif now >= self._at(made, self._settings.close_at):
-                changed = dict(state="unscored", exit_reason="data_gap")
+                made = self._save(made, dict(state="exited", exit_price=bid, exit_reason=reason), alerts, seen("exit"))
+            elif now >= closes:
+                made = self._save(made, dict(state="unscored", exit_reason="data_gap"), alerts, seen("unscored"))
             else:
-                changed = {}
-            made = self._save(made, changed, alerts)
+                made = self._save(made, {}, alerts)
         if system and made.fill_price is not None and now > made.valid_until and "limit_ended" not in sent:
             # After an exit alert, no word about a stop order: that alert already said what to do with a position.
             build = notify.msg_limit_ended_after_exit if sent & _EXITS else notify.msg_limit_ended
@@ -463,10 +505,17 @@ class Watcher:
                   stale_after: Optional[datetime] = None, once: bool = True) -> Outgoing:
         return Outgoing(signal_id, track, kind, text, now, self._dry_run, stale_after, once)
 
-    def _save(self, made: Signal, changed: dict, alerts: list[Outgoing]) -> Signal:
-        """Write the change and the alerts queued so far in one transaction."""
+    def _fresh(self, quote: Optional[Quote], now: datetime) -> bool:
+        """Whether a quote can be acted on: its option traded within the stale time. A quote that stopped changing
+        is not a price."""
+        if quote is None or quote.last_trade_time is None:
+            return False
+        return now - quote.last_trade_time <= timedelta(seconds=self._settings.stale_seconds)
+
+    def _save(self, made: Signal, changed: dict, alerts: list[Outgoing], seen: Optional[MarketSeen] = None) -> Signal:
+        """Write the change, the market it was judged on and the alerts queued so far in one transaction."""
         if changed:
-            self._store.update_signal(made.signal_id, alerts=list(alerts), **changed)
+            self._store.update_signal(made.signal_id, alerts=list(alerts), seen=seen, **changed)
             made = replace(made, **changed)
         elif alerts:
             self._store.queue_alerts(list(alerts))

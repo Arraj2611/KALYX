@@ -91,6 +91,21 @@ class Outgoing:
 
 
 @dataclass(frozen=True)
+class MarketSeen:
+    """The market a system fill or exit was judged on, kept so that it can be checked and replayed. ``event`` is
+    ``fill``, ``exit`` or ``unscored``. ``index`` is the index value used: ``None`` when missing or frozen. The quote's
+    fields are ``None`` when there was no quote."""
+
+    event: str
+    at: datetime
+    received_at: Optional[datetime]
+    last_trade_time: Optional[datetime]
+    bid: Optional[float]
+    ask: Optional[float]
+    index: Optional[float]
+
+
+@dataclass(frozen=True)
 class Alert:
     """An alert as stored, with what became of it."""
 
@@ -203,6 +218,22 @@ class _AlertRow(_Base):
     dry_run: Mapped[Optional[bool]] = mapped_column(Boolean)
 
 
+class _SeenRow(_Base):
+    """One per system fill or exit; a file made before it gets the table, empty."""
+
+    __tablename__ = "market_seen"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    signal_id: Mapped[str] = mapped_column(String, nullable=False, index=True)
+    event: Mapped[str] = mapped_column(String, nullable=False)
+    at: Mapped[datetime] = mapped_column(_UtcTime, nullable=False)
+    received_at: Mapped[Optional[datetime]] = mapped_column(_UtcTime)
+    last_trade_time: Mapped[Optional[datetime]] = mapped_column(_UtcTime)
+    bid: Mapped[Optional[float]] = mapped_column(Float)
+    ask: Mapped[Optional[float]] = mapped_column(Float)
+    index: Mapped[Optional[float]] = mapped_column("index_value", Float)
+
+
 _LOCK_WAIT_SECONDS = 30
 
 
@@ -277,10 +308,13 @@ class SignalStore:
             wanted.append(_SignalRow.kind == kind)
         return self._signals(*wanted)
 
-    def update_signal(self, signal_id: str, /, alerts: Sequence[Outgoing] = (), **changed) -> None:
+    def update_signal(
+        self, signal_id: str, /, alerts: Sequence[Outgoing] = (), seen: Optional[MarketSeen] = None, **changed
+    ) -> None:
         """Record what happened to a signal, and queue the alerts that tell of it in the same transaction, so that
-        neither is kept without the other. Raises ``KeyError`` for an unknown id and ``ValueError`` for anything
-        but its state, fill price, exit price and exit reason."""
+        neither is kept without the other; ``seen``, the market it was judged on, goes in the same transaction.
+        Raises ``KeyError`` for an unknown id and ``ValueError`` for anything but its state, fill price, exit price
+        and exit reason."""
         refused = sorted(changed.keys() - _MAY_CHANGE)
         if refused:
             raise ValueError(f"cannot be changed on a signal: {', '.join(refused)}")
@@ -292,7 +326,15 @@ class SignalStore:
                 raise KeyError(f"no signal {signal_id}")
             for name, value in changed.items():
                 setattr(row, name, value)
+            if seen is not None:
+                session.add(_SeenRow(signal_id=signal_id, **{f.name: getattr(seen, f.name) for f in fields(MarketSeen)}))
             _queue(session, alerts)
+
+    def market_seen(self, signal_id: str) -> list[MarketSeen]:
+        """The market each system fill and exit of a signal was judged on, in the order they happened."""
+        statement = select(_SeenRow).where(_SeenRow.signal_id == signal_id).order_by(_SeenRow.id)
+        with self._sessions() as session:
+            return [_copy(MarketSeen, row) for row in session.scalars(statement)]
 
     def proposed_sides(self, day: date, dry_run: Optional[bool] = None) -> set[str]:
         """The directions already published or blocked that day. Baselines are not proposals of the rule."""

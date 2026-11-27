@@ -416,9 +416,12 @@ def test_a_still_index_while_options_do_not_trade_either_is_not_lost(tmp_path):
     watch.traded = AFTER - timedelta(seconds=5)
     watch.tick()
 
-    watch.walk(AFTER + timedelta(minutes=3), step=3)
-
+    watch.walk(AFTER + timedelta(seconds=110), step=3)
     assert watch.heads() == []
+
+    # Then the option's own quote is too old to act on (stale after 120 s): its data is lost, the index never is.
+    watch.walk(AFTER + timedelta(minutes=3), step=3)
+    assert watch.heads() == ["DATA LOST"]
 
 
 def test_at_the_exit_time_without_a_bid_the_owner_is_told_and_no_price_is_invented(tmp_path):
@@ -918,3 +921,208 @@ def test_reports_written_by_another_store_on_the_same_file_are_read_each_tick(tm
     watch.tick(AFTER + timedelta(seconds=3), bid=80.0)
 
     assert watch.heads() == []
+
+
+# --- a frozen option quote ----------------------------------------------------------------------------------------
+
+
+STALE = timedelta(seconds=SETTINGS.stale_seconds)
+
+
+def test_a_frozen_quote_is_no_price_no_exit_is_judged_and_data_lost_follows(tmp_path):
+    watch = Watch(tmp_path, filled(), at=AFTER)
+    watch.traded = AFTER - STALE - timedelta(seconds=1)  # the option has not traded for longer than the stale time
+
+    watch.walk(AFTER + timedelta(seconds=27), step=3, bid=50.0)  # far below the stop, but frozen
+    assert watch.signal().state == "filled" and watch.heads() == []
+
+    watch.walk(AFTER + timedelta(seconds=33), step=3, bid=50.0)
+    assert watch.heads() == ["DATA LOST"] and watch.signal().state == "filled"
+
+    watch.traded = None  # it trades again
+    watch.tick(AFTER + timedelta(seconds=36), bid=50.0)
+    assert watch.heads() == ["DATA LOST", "DATA BACK", "STOP"] and watch.signal().exit_reason == "stop"
+
+
+@pytest.mark.parametrize("traded", [MADE - STALE - timedelta(seconds=1), "none"])
+def test_a_frozen_quote_or_one_without_a_trade_time_is_not_a_fill(tmp_path, monkeypatch, traded):
+    watch = Watch(tmp_path, signal())
+    frozen = quote(CALL, MADE, ask=100.0, traded=traded if traded != "none" else MADE)
+    if traded == "none":
+        frozen = Quote(**{**frozen.__dict__, "last_trade_time": None})
+    monkeypatch.setattr(watch.data, "quote", lambda symbol: frozen)
+
+    watch.tick()
+
+    assert watch.signal().state == "pending" and watch.heads() == ["SIGNAL"]
+
+
+def test_a_quote_that_traded_within_the_stale_time_is_used(tmp_path):
+    watch = Watch(tmp_path, filled(), at=AFTER)
+    watch.traded = AFTER + timedelta(seconds=3) - STALE
+
+    watch.tick(AFTER + timedelta(seconds=3), bid=80.0)
+
+    assert watch.signal().exit_reason == "stop"
+
+
+def test_a_frozen_index_is_still_lost_when_the_options_trade_and_not_when_their_quotes_are_frozen(tmp_path):
+    watch = Watch(tmp_path, filled(), at=AFTER)
+    watch.index_moves = False
+    watch.traded = AFTER - STALE - timedelta(seconds=1)
+    watch.tick()
+
+    watch.walk(AFTER + timedelta(seconds=45), step=3)
+
+    assert watch.heads() == ["DATA LOST"]  # the option's own price is lost; the index is not judged lost
+
+
+# --- what a fill and an exit were judged on -----------------------------------------------------------------------
+
+
+def test_a_system_fill_and_exit_keep_the_quote_and_index_they_were_judged_on(tmp_path):
+    watch = Watch(tmp_path, signal())
+    watch.tick(MADE + timedelta(seconds=3), ask=140.50)
+    watch.tick(MADE + timedelta(seconds=6), bid=90.0)
+
+    fill, out = watch.store.market_seen("20261127-0936-01")
+    assert (fill.event, fill.at, fill.received_at, fill.ask, fill.bid) == (
+        "fill", MADE + timedelta(seconds=3), MADE + timedelta(seconds=3), 140.50, 140.45)
+    assert fill.last_trade_time == MADE + timedelta(seconds=2) and fill.index == 25690.05
+    assert (out.event, out.bid, out.ask, out.received_at) == ("exit", 90.0, 140.55, MADE + timedelta(seconds=6))
+    assert out.last_trade_time == MADE + timedelta(seconds=5) and out.index == 25690.0
+
+
+def test_an_unscored_close_keeps_what_was_seen_and_none_for_a_missing_quote(tmp_path):
+    watch = Watch(tmp_path, filled(), at=ist(15, 29, 57))
+    watch.data.quotes[CALL] = DataError("quote: timeout")
+
+    watch.tick(ist(15, 30))
+
+    (seen,) = watch.store.market_seen("20261127-0936-01")
+    assert (seen.event, seen.received_at, seen.bid, seen.ask, seen.last_trade_time) == (
+        "unscored", None, None, None, None)
+
+
+def test_a_database_made_before_the_record_of_what_was_seen_still_works(tmp_path):
+    import sqlite3
+
+    SignalStore(tmp_path / "signals.db").add_signal(filled())
+    with sqlite3.connect(tmp_path / "signals.db") as connection:
+        connection.execute("DROP TABLE market_seen")
+
+    watch = Watch(tmp_path, at=AFTER)
+    watch.tick(AFTER + timedelta(seconds=3), bid=80.0)
+
+    assert watch.signal().exit_reason == "stop" and len(watch.store.market_seen("20261127-0936-01")) == 1
+
+
+# --- a position the owner reported, whatever the system's record says ---------------------------------------------
+
+
+@pytest.mark.parametrize("state", ["pending", "filled", "exited", "expired"])
+def test_a_reported_position_is_followed_in_every_system_state_also_after_a_restart(tmp_path, state):
+    made = signal(state=state, fill_price=None if state in ("pending", "expired") else 140.55,
+                  exit_price=90.0 if state == "exited" else None, exit_reason="stop" if state == "exited" else None)
+    watch = Watch(tmp_path, made, at=AFTER)
+    watch.store.add_report("20261127-0936-01", "took", 150.0, AFTER)
+
+    watch.tick()
+    assert watch.heads() == ["YOUR LEVELS"] and watch.watcher.watching
+
+    again = Watch(tmp_path, at=AFTER + timedelta(minutes=1))
+    again.watcher.announce_restart()
+    again.tick(AFTER + timedelta(minutes=1, seconds=3), bid=97.5)  # the owner's stop
+
+    assert [_head(text) for text in again.notifier.sent] == ["Watcher restarted", "STOP"]
+    assert "20261127-0936-01" in again.notifier.sent[0] and "Stop 97.50." in again.notifier.sent[1]
+    assert OWN_FILL not in again.notifier.sent[1]
+
+
+@pytest.mark.parametrize("state", ["pending", "filled", "exited", "expired"])
+def test_a_reported_position_gets_the_index_and_time_alerts_in_every_system_state(tmp_path, state):
+    made = signal(state=state, fill_price=None if state in ("pending", "expired") else 140.55)
+    first = Watch(tmp_path, made, at=ist(14, 59))
+    first.store.add_report("20261127-0936-01", "took", 141.0, ist(14, 59))
+    first.tick()
+
+    again = Watch(tmp_path, at=ist(14, 59, 30))
+    again.tick()
+    again.walk(ist(15, 10), step=20)
+    (tmp_path / "b").mkdir()
+    index = Watch(tmp_path / "b", signal(state=state), at=AFTER)
+    index.store.add_report("20261127-0936-01", "took", 141.0, AFTER)
+    index.tick(AFTER + timedelta(seconds=3), index=25620.0)
+
+    assert [_head(text) for text in first.notifier.sent] == ["YOUR LEVELS"]
+    assert [_head(text) for text in again.notifier.sent] == ["TIME WARNING", "TIME EXIT"]
+    assert index.heads() == ["YOUR LEVELS", "INDEX LEVEL"]
+
+
+# --- alerts of an earlier day -------------------------------------------------------------------------------------
+
+
+def test_an_exit_alert_not_delivered_by_the_close_is_never_sent_the_next_day(tmp_path):
+    first = Watch(tmp_path, filled(), at=AFTER, notifier=FakeNotifier(answer=lambda: False))
+    first.tick(AFTER + timedelta(seconds=3), bid=80.0)
+    (waiting,) = first.store.undelivered_alerts()
+    assert waiting.stale_after == ist(15, 30)
+
+    again = Watch(tmp_path, at=ist(9, 20, day=28))
+    again.watcher.tick()
+
+    assert again.notifier.sent == [] and again.store.undelivered_alerts() == []
+    assert any("out of date" in line and "stop 20261127-0936-01" in line for line in again.printed)
+
+
+def test_an_alert_queued_before_it_had_a_stale_time_is_not_sent_on_a_later_day(tmp_path):
+    from app.signals.store import Outgoing
+
+    store = SignalStore(tmp_path / "signals.db")
+    store.add_signal(filled())
+    store.queue_alerts([Outgoing("20261127-0936-01", "system", "target", "TARGET reached", AFTER, False)])
+
+    again = Watch(tmp_path, at=ist(9, 20, day=28))
+    again.watcher.tick()
+
+    assert again.notifier.sent == [] and any("out of date" in line for line in again.printed)
+
+
+def test_after_the_close_an_alert_of_that_day_is_out_of_date(tmp_path):
+    watch = Watch(tmp_path, filled(), at=ist(15, 29, 50), notifier=FakeNotifier(False))
+    watch.tick(ist(15, 29, 53), bid=80.0)
+
+    watch.tick(ist(15, 30, 1))
+
+    assert watch.heads() == ["STOP"] and watch.store.undelivered_alerts() == []
+    assert any("out of date" in line for line in watch.printed)
+
+
+def test_alerts_held_back_behind_one_that_did_not_arrive_are_shown_on_the_console_once(tmp_path):
+    watch = Watch(tmp_path, filled(), put("20261127-0936-02", state="filled", fill_price=140.55), at=AFTER,
+                  notifier=FakeNotifier(answer=lambda: False))
+    watch.watcher.announce_restart()  # does not arrive
+
+    watch.tick(AFTER + timedelta(seconds=3), bid=80.0)
+    watch.tick(AFTER + timedelta(seconds=6), symbol=PUT, bid=80.0)
+    watch.walk(AFTER + timedelta(seconds=40), step=3)
+
+    held = [line for line in watch.printed if line.startswith("!!! NOT YET SENT")]
+    assert [line.splitlines()[1].split(" ")[0] for line in held] == ["STOP", "STOP"]
+    assert "20261127-0936-01" in held[0] and "20261127-0936-02" in held[1]
+    assert watch.heads().count("STOP") == 0  # none overtook the restart announcement
+
+
+# --- a test message that arrives ends the wait ----------------------------------------------------------------------
+
+
+def test_a_test_message_that_arrived_sends_what_waits_without_the_retry_wait(tmp_path):
+    watch = Watch(tmp_path, filled(), at=AFTER, notifier=FakeNotifier(False))
+    watch.tick(AFTER + timedelta(seconds=3), bid=80.0)
+    watch.tick(AFTER + timedelta(seconds=4))
+    assert watch.heads() == ["STOP"]  # failed, and the next try waits 5 seconds
+
+    watch.watcher.alerts_arrived()
+
+    assert watch.heads() == ["STOP", "STOP"] and watch.store.alert_sent("20261127-0936-01", "system", "stop")
+    assert watch.notifier.sent_at[-1] == AFTER + timedelta(seconds=4)
