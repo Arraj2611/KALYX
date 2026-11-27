@@ -1,5 +1,8 @@
 """Shared test setup.
 
+Tests never read `backend/.env`, which holds real broker keys: the settings are pointed at an empty file, and
+the two required Zerodha values are replaced with dummies. This has to happen before anything imports `app.config`.
+
 Tests that import the real FastAPI app need `kiteconnect`, the Zerodha SDK, which is only present in the
 real runtime. When it is not installed a stand-in module is registered; routing and auth do not use it.
 """
@@ -9,6 +12,10 @@ import sys
 import types
 
 import pytest
+
+os.environ["KALYX_ENV_FILE"] = os.devnull
+os.environ["ZERODHA_API_KEY"] = "test-zerodha-key"
+os.environ["ZERODHA_API_SECRET"] = "test-zerodha-secret"
 
 try:
     import kiteconnect  # noqa: F401
