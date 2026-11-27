@@ -84,23 +84,37 @@ def test_the_scan_catches_each_forbidden_call(tmp_path):
     ]
 
 
-def _harness_imports(path: Path) -> list[int]:
-    """Line numbers of imports of the harness package in a module."""
-    lines = []
+def _harness_imports(path: Path) -> list[tuple[int, str]]:
+    """Line number and module of each import of the harness package in a module."""
+    found = []
     for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
         if isinstance(node, ast.Import):
-            lines += [node.lineno for alias in node.names if alias.name.split(".")[0] == "harness"]
+            found += [(node.lineno, alias.name) for alias in node.names if alias.name.split(".")[0] == "harness"]
         elif isinstance(node, ast.ImportFrom) and node.level == 0 and (node.module or "").split(".")[0] == "harness":
-            lines.append(node.lineno)
-    return lines
+            found.append((node.lineno, node.module))
+    return found
+
+
+# The one exception: the signal wing records and times what it sees with the harness's event store and clock
+# (design 6.2). Only these two modules, named in full, and only from files under app/signals.
+SIGNALS_MAY_IMPORT = {"harness.clock", "harness.store"}
+
+
+def _forbidden_harness_imports(backend: Path) -> list[str]:
+    offenders = []
+    for path in sorted((backend / "app").rglob("*.py")):
+        relative = path.relative_to(backend)
+        in_signals = relative.parts[:2] == ("app", "signals")
+        offenders += [
+            f"{relative.as_posix()}:{line} {module}"
+            for line, module in _harness_imports(path)
+            if not (in_signals and module in SIGNALS_MAY_IMPORT)
+        ]
+    return offenders
 
 
 def test_production_code_never_imports_the_harness():
-    offenders = [
-        f"{path.relative_to(BACKEND).as_posix()}:{line}"
-        for path in sorted((BACKEND / "app").rglob("*.py"))
-        for line in _harness_imports(path)
-    ]
+    offenders = _forbidden_harness_imports(BACKEND)
     assert not offenders, "app imports the eval package:\n" + "\n".join(offenders)
 
 
@@ -108,4 +122,32 @@ def test_the_import_scan_catches_both_import_forms(tmp_path):
     source = tmp_path / "bad.py"
     source.write_text("import harness.clock\nfrom harness.clock import Clock\nfrom app import harness_like\n")
 
-    assert _harness_imports(source) == [1, 2]
+    assert _harness_imports(source) == [(1, "harness.clock"), (2, "harness.clock")]
+
+
+def test_only_the_signal_wing_may_import_the_harness_clock_and_store(tmp_path):
+    allowed = "import harness.clock\nfrom harness.store import EventStore\n"
+    files = {
+        "app/signals/allowed.py": allowed,
+        "app/signals/deeper/allowed.py": allowed,
+        "app/signals/bad.py": "import harness\nfrom harness import store\nimport harness.replay\n"
+                              "from harness.gates import x\nimport harness.store.inner\n",
+        "app/signals.py": "import harness.clock\n",
+        "app/signals_old/bad.py": "from harness.store import EventStore\n",
+        "app/agents/signals/bad.py": "from harness.clock import Clock\n",
+    }
+    for name, text in files.items():
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+
+    assert sorted(_forbidden_harness_imports(tmp_path)) == [
+        "app/agents/signals/bad.py:1 harness.clock",
+        "app/signals.py:1 harness.clock",
+        "app/signals/bad.py:1 harness",
+        "app/signals/bad.py:2 harness",
+        "app/signals/bad.py:3 harness.replay",
+        "app/signals/bad.py:4 harness.gates",
+        "app/signals/bad.py:5 harness.store.inner",
+        "app/signals_old/bad.py:1 harness.store",
+    ]
