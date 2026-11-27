@@ -12,7 +12,7 @@ from typing import Optional
 from zoneinfo import ZoneInfo
 
 from app.markets.calendar import MarketCalendar
-from app.signals.models import Candle, Clock, Contract, DataError, MarketData, Quote
+from app.signals.models import Candle, Clock, Contract, DataError, MarketData, Quote, completed_candles
 from app.signals.settings import SignalSettings
 from harness.store import EventStore
 
@@ -25,7 +25,8 @@ _QUOTE_FAILURES_BEFORE_GIVING_UP = 3  # in a row: then the data is down, and wai
 @dataclass(frozen=True)
 class Snapshot:
     """What was seen in one cycle. ``taken_at`` is when all of it was in hand; what could not be had is in
-    ``errors`` and is otherwise empty (``index_price`` is ``None``)."""
+    ``errors`` and is otherwise empty (``index_price`` is ``None``). ``candles`` are those completed when they were
+    asked for, which is before ``taken_at``; they may include some from outside the regular session."""
 
     taken_at: datetime
     index_price: Optional[float]
@@ -60,10 +61,13 @@ def take_snapshot(data: MarketData, clock: Clock, settings: SignalSettings) -> S
 
     candles: list[Candle] = []
     first_day = datetime.combine(today - timedelta(days=_CANDLE_DAYS), time(0), tzinfo=_IST)
+    asked = clock()  # the quotes that follow take a while: a candle forming now would look completed by taken_at
     try:
-        candles = data.candles_5m(first_day.astimezone(timezone.utc), clock())
+        fetched = data.candles_5m(first_day.astimezone(timezone.utc), asked)
     except DataError as error:
         errors.append(str(error))
+    else:
+        candles = completed_candles(fetched, asked, settings.candle_settle_seconds)
 
     contracts: list[Contract] = []
     greeks: dict[str, dict] = {}

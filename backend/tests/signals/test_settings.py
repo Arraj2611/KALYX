@@ -36,6 +36,7 @@ def test_every_shipped_value_is_the_agreed_one():
         "cycle_seconds": 60,
         "strikes_each_side": 8,
         "stale_seconds": 120,
+        "candle_settle_seconds": 60,
         "per_second": 8,
         "per_minute": 240,
         "range_end": time(9, 30),
@@ -93,7 +94,9 @@ def test_the_loss_limits_can_be_set(tmp_path: Path):
 @pytest.mark.parametrize("bad", [
     {"stop_pct": 0}, {"stop_pct": 1}, {"target_r": 0}, {"max_signals_per_day": 0}, {"unknown_key": 1},
     {"version": "abc"},
-    {"cycle_seconds": 0}, {"cycle_seconds": 1.5}, {"per_second": True}, {"sma_bars": "20"},
+    {"cycle_seconds": 0}, {"cycle_seconds": 1.5},
+    {"candle_settle_seconds": 0}, {"candle_settle_seconds": -60}, {"candle_settle_seconds": 60.0},
+    {"per_second": True}, {"sma_bars": "20"},
     {"baseline_seed": None}, {"target_r": float("inf")}, {"stop_pct": float("nan")}, {"stop_pct": None},
     {"max_spread_pct": 0}, {"min_volume": -1}, {"max_premium": 0}, {"daily_loss_stop": -100},
     {"delta_high": 1.0}, {"target_delta": 0.60}, {"delta_low": 0.45},

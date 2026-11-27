@@ -71,7 +71,7 @@ def market(at: datetime = MID_SESSION, cls=FakeData, **changed) -> FakeData:
     values = dict(
         contracts=contracts,
         index_price=INDEX,
-        candles=[Candle(at - timedelta(minutes=minutes), 25650.0, 25700.0, 25600.0, 25680.0) for minutes in (10, 5)],
+        candles=[Candle(at - timedelta(minutes=minutes), 25650.0, 25700.0, 25600.0, 25680.0) for minutes in (15, 10)],
         strikes=chain,
         greeks={expiry: {c.symbol: {"delta": 0.4, "iv": None} for c in contracts if c.expiry == expiry}
                 for expiry in (THIS_WEEK, NEXT_WEEK)},
@@ -189,6 +189,55 @@ def test_the_snapshot_is_stamped_when_everything_is_in_hand():
     snap = take_snapshot(market(cls=Slow), clock, SETTINGS)
 
     assert snap.taken_at == MID_SESSION + timedelta(seconds=32)
+
+
+def bar(start: datetime) -> Candle:
+    return Candle(start, 25650.0, 25700.0, 25600.0, 25680.0)
+
+
+@pytest.mark.parametrize("slow_part", ["candles_5m", "quote"])
+def test_a_candle_still_forming_when_asked_for_is_not_kept(slow_part):
+    asked = ist(11, 27, 9, 35, 56)  # the 09:30 bar is 4 seconds short of settled
+    clock = ControlledClock(asked)
+
+    class Slow(FakeData):
+        def candles_5m(self, start, end):
+            answer = super().candles_5m(start, end)
+            if slow_part == "candles_5m":
+                clock.advance(timedelta(seconds=8))
+            return answer
+
+        def quote(self, name):
+            if slow_part == "quote":
+                clock.advance(timedelta(seconds=1))
+            return super().quote(name)
+
+    done, forming = bar(ist(11, 27, 9, 25)), bar(ist(11, 27, 9, 30))
+
+    snap = take_snapshot(market(asked, cls=Slow, candles=[done, forming]), clock, SETTINGS)
+
+    assert snap.taken_at >= ist(11, 27, 9, 36)  # by then the 09:30 bar looks completed
+    assert snap.candles == (done,)
+
+
+@pytest.mark.parametrize("past_its_end, kept", [(0, False), (30, False), (59, False), (60, True), (61, True)])
+def test_a_candle_is_completed_once_it_has_settled_after_its_end(past_its_end, kept):
+    last = bar(MID_SESSION - timedelta(minutes=5, seconds=past_its_end))
+
+    assert take(market(candles=[last])).candles == ((last,) if kept else ())
+
+
+def test_the_settle_time_of_a_candle_is_a_setting():
+    last = bar(MID_SESSION - timedelta(minutes=5, seconds=90))
+    longer = replace(SETTINGS, candle_settle_seconds=120)
+
+    assert take(market(candles=[last]), settings=longer).candles == ()
+
+
+def test_completed_candles_from_outside_the_session_are_kept():
+    outside = [bar(ist(11, 26, 9, 0)), bar(ist(11, 26, 15, 55))]
+
+    assert take(market(candles=outside)).candles == tuple(outside)
 
 
 def test_one_failed_quote_is_recorded_not_fatal():

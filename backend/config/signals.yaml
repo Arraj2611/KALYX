@@ -8,6 +8,7 @@
 cycle_seconds: 60          # one decision per cycle while the market is open
 strikes_each_side: 8       # strikes quoted each side of the index, calls and puts
 stale_seconds: 120         # a last trade older than this is not usable
+candle_settle_seconds: 60  # a 5-minute candle counts only this long after its end; before that it still changes
 per_second: 8              # throttle: most requests in a second
 per_minute: 240            # throttle: most requests in a minute
 

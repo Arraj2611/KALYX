@@ -12,12 +12,10 @@ from datetime import date, datetime, time, timedelta
 from typing import Literal, Optional, Sequence, Union
 from zoneinfo import ZoneInfo
 
-from app.signals.models import Candle
+from app.signals.models import CANDLE_LENGTH, SESSION_OPEN, Candle, completed_candles, regular_session
 from app.signals.settings import SignalSettings
 
 _IST = ZoneInfo("Asia/Kolkata")
-_BAR = timedelta(minutes=5)
-_OPEN = time(9, 15)
 _STALE_AFTER = timedelta(minutes=10)  # since the latest completed candle ended
 
 Direction = Literal["UP", "DOWN"]
@@ -41,24 +39,27 @@ def propose(
     Only the first 5-minute close of the day beyond a side of the opening range, and beyond the average, can be
     proposed, and only while it is the latest completed candle and the candles are not stale. ``candles`` are
     5-minute candles in any order and may reach back over earlier sessions; of two with one start, the later in the
-    sequence is used.
+    sequence is used. Only completed ones of the regular session are judged or averaged.
     """
     local = now.astimezone(_IST)
     if not settings.entry_from <= local.time() <= settings.entry_until:
         return "outside_entry_hours"
 
-    by_start = {candle.start: candle for candle in candles}
-    completed = [by_start[start] for start in sorted(by_start) if start + _BAR <= now]
+    by_start = {candle.start: candle for candle in regular_session(candles)}
+    in_order = [by_start[start] for start in sorted(by_start)]
+    completed = completed_candles(in_order, now, settings.candle_settle_seconds)
 
     opening = _opening_range(completed, local.date(), settings.range_end)
     if opening is None:
         return "range_not_complete"
-    if len(completed) < settings.sma_bars:
+    range_end = datetime.combine(local.date(), settings.range_end, tzinfo=_IST)
+    # With these, every candle after the range has an average, so none of them can be passed over unjudged.
+    if sum(candle.start < range_end for candle in completed) < settings.sma_bars - 1:
         return "too_few_candles"
 
-    breakouts = _first_breakouts(completed, local.date(), opening, settings)  # earliest first
+    breakouts = _first_breakouts(completed, range_end, opening, settings.sma_bars)  # earliest first
     latest = completed[-1]
-    fresh = now - (latest.start + _BAR) <= _STALE_AFTER
+    fresh = now - (latest.start + CANDLE_LENGTH) <= _STALE_AFTER
 
     reason = "no_breakout"
     for breakout in breakouts:
@@ -88,35 +89,31 @@ def baseline(proposal: Proposal, index_price: float, day: date, seed: int) -> Pr
 def _opening_range(completed: list[Candle], today: date, range_end: time) -> Optional[tuple[float, float]]:
     """High and low from 09:15 to ``range_end``; ``None`` unless every candle of it is there."""
     by_start = {candle.start: candle for candle in completed}
-    start = datetime.combine(today, _OPEN, tzinfo=_IST)
+    start = datetime.combine(today, SESSION_OPEN, tzinfo=_IST)
     end = datetime.combine(today, range_end, tzinfo=_IST)
     opening = []
-    while start + _BAR <= end:
+    while start + CANDLE_LENGTH <= end:
         if start not in by_start:
             return None
         opening.append(by_start[start])
-        start += _BAR
+        start += CANDLE_LENGTH
     if not opening:
         return None
     return max(candle.high for candle in opening), min(candle.low for candle in opening)
 
 
 def _first_breakouts(
-    completed: list[Candle], today: date, opening: tuple[float, float], settings: SignalSettings
+    completed: list[Candle], range_end: datetime, opening: tuple[float, float], sma_bars: int
 ) -> list[Proposal]:
-    """Today's first breakout of each side that has one, earliest first. ``completed`` is oldest first.
-
-    A candle with fewer than ``sma_bars`` closes up to and including its own has no average and cannot break out.
-    """
+    """Today's first breakout of each side that has one, earliest first. ``completed`` is oldest first and has at
+    least ``sma_bars - 1`` candles starting before ``range_end``."""
     high, low = opening
-    range_end = datetime.combine(today, settings.range_end, tzinfo=_IST)
     found: dict[str, Proposal] = {}
-    for position in range(settings.sma_bars - 1, len(completed)):
-        candle = completed[position]
+    for position, candle in enumerate(completed):
         if candle.start < range_end:  # which also leaves out every earlier session
             continue
-        window = completed[position + 1 - settings.sma_bars : position + 1]
-        average = sum(bar.close for bar in window) / settings.sma_bars
+        window = completed[position + 1 - sma_bars : position + 1]
+        average = sum(bar.close for bar in window) / sma_bars
         if candle.close > high and candle.close > average:
             direction, side, edge, invalidation = "UP", "above", high, low
         elif candle.close < low and candle.close < average:
@@ -126,7 +123,7 @@ def _first_breakouts(
         if direction not in found:
             reason = (
                 f"first 5-minute close {side} the opening range: {candle.close:.2f} {side} {edge:.2f} and "
-                f"{side} the {settings.sma_bars}-bar average {average:.2f}"
+                f"{side} the {sma_bars}-bar average {average:.2f}"
             )
             found[direction] = Proposal(direction, invalidation, reason, candle.start)
     return list(found.values())

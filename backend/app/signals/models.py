@@ -3,13 +3,19 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, datetime
-from typing import Callable, Literal, Optional, Protocol
+from datetime import date, datetime, time, timedelta
+from typing import Callable, Iterable, Literal, Optional, Protocol
+from zoneinfo import ZoneInfo
 
 # The same shape as harness.clock.Clock, written out here because the app never imports the eval package.
 Clock = Callable[[], datetime]  # always timezone-aware UTC
 
 Kind = Literal["CE", "PE"]
+
+CANDLE_LENGTH = timedelta(minutes=5)
+SESSION_OPEN = time(9, 15)  # India time, as is the close
+SESSION_CLOSE = time(15, 30)
+_IST = ZoneInfo("Asia/Kolkata")
 
 
 class DataError(RuntimeError):
@@ -23,6 +29,19 @@ class Candle:
     high: float
     low: float
     close: float
+
+
+def completed_candles(candles: Iterable[Candle], asked: datetime, settle_seconds: int) -> list[Candle]:
+    """Those that had ended at least ``settle_seconds`` before ``asked``, the time they were asked for, in the order
+    given. A candle fetched sooner may hold part values: the broker still changes it just after its end."""
+    settled_after = CANDLE_LENGTH + timedelta(seconds=settle_seconds)
+    return [candle for candle in candles if candle.start + settled_after <= asked]
+
+
+def regular_session(candles: Iterable[Candle]) -> list[Candle]:
+    """Those that start from 09:15 and before 15:30 India time, in the order given. The broker also sends pre-open
+    and after-close candles for earlier sessions; no rule judges or averages them."""
+    return [candle for candle in candles if SESSION_OPEN <= candle.start.astimezone(_IST).time() < SESSION_CLOSE]
 
 
 @dataclass(frozen=True)

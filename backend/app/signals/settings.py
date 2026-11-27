@@ -27,6 +27,7 @@ class SignalSettings:
     cycle_seconds: int
     strikes_each_side: int
     stale_seconds: int
+    candle_settle_seconds: int
     per_second: int
     per_minute: int
     range_end: time
@@ -107,6 +108,7 @@ _PARSERS: dict[str, Callable[[str, Any], Any]] = {
     "cycle_seconds": _count,
     "strikes_each_side": _count,
     "stale_seconds": _count,
+    "candle_settle_seconds": _count,
     "per_second": _count,
     "per_minute": _count,
     "range_end": _clock_time,
