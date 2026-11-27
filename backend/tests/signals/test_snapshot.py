@@ -22,6 +22,7 @@ from app.signals.snapshot import (
     take_snapshot,
     usable_contracts,
 )
+from app.signals.store import SignalStore
 from harness.clock import ControlledClock
 from harness.store import EventStore, make_session_factory
 from tests.signals.fakes import FakeData
@@ -461,6 +462,8 @@ class Run:
         self.events = store(tmp_path)
         self.holidays = HOLIDAYS if holidays is None else holidays
         self.holidays_path = tmp_path / "market_holidays.yaml"
+        self.signals = SignalStore(tmp_path / "signals.db")
+        self.kill_flag = tmp_path / "kill.flag"
         self.slept = []
 
     def sleep(self, seconds: float) -> None:
@@ -470,7 +473,8 @@ class Run:
 
     def deps(self) -> command.Deps:
         return command.Deps(settings=SETTINGS, data=self.data, events=self.events, holidays=self.holidays,
-                            holidays_path=self.holidays_path, clock=self.clock, sleep=self.sleep)
+                            holidays_path=self.holidays_path, clock=self.clock, sleep=self.sleep,
+                            store=self.signals, kill_flag=self.kill_flag)
 
     def record(self) -> int:
         return command.main(["record"], deps_factory=self.deps)

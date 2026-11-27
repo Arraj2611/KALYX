@@ -1,4 +1,4 @@
-"""Commands of the signal wing, run from ``backend/``: ``python -m app.signals record``.
+"""Commands of the signal wing, run from ``backend/``: ``python -m app.signals record`` or ``run``.
 
 Nothing here places an order. ``app.config`` (which reads ``backend/.env``) is imported only when the real
 dependencies are built.
@@ -16,10 +16,12 @@ from typing import Callable, Mapping, Optional, Sequence
 from zoneinfo import ZoneInfo
 
 from app.markets.calendar import SESSIONS, MarketCalendar, load_holidays
+from app.signals.cycle import CycleDeps, Decision, run_cycle
 from app.signals.groww_data import GrowwData
 from app.signals.models import Clock, DataError, MarketData
 from app.signals.settings import SignalSettings, load_settings
 from app.signals.snapshot import Snapshot, save_snapshot, take_snapshot, usable_contracts
+from app.signals.store import Signal, SignalStore
 from harness.clock import system_clock
 from harness.store import EventStore, make_session_factory
 
@@ -27,6 +29,8 @@ _BACKEND = Path(__file__).resolve().parents[2]
 SETTINGS_PATH = _BACKEND / "config" / "signals.yaml"
 HOLIDAYS_PATH = _BACKEND / "config" / "market_holidays.yaml"
 DATA_DIR = _BACKEND / "data" / "signals"  # git-ignored: the instrument cache and the databases
+STORE_PATH = DATA_DIR / "signals.db"  # decisions and signals
+KILL_FLAG_PATH = DATA_DIR / "kill.flag"  # while it is there, every new signal is blocked
 
 _IST = ZoneInfo("Asia/Kolkata")
 _LONGEST_WAIT_SECONDS = 60.0  # before the open the clock is looked at this often, so a computer that slept recovers
@@ -48,6 +52,8 @@ class Deps:
     holidays_path: Path
     clock: Clock
     sleep: Callable[[float], None]
+    store: SignalStore
+    kill_flag: Path
 
 
 def build_deps() -> Deps:
@@ -67,18 +73,23 @@ def build_deps() -> Deps:
         holidays_path=HOLIDAYS_PATH,
         clock=system_clock,
         sleep=time.sleep,
+        store=SignalStore(STORE_PATH),
+        kill_flag=KILL_FLAG_PATH,
     )
 
 
-# --- record -------------------------------------------------------------------------------------------------------
+# --- the market day -----------------------------------------------------------------------------------------------
 
 
-def record(deps: Deps) -> int:
-    """Take and save one snapshot a cycle while the market is open; wait for the open, stop after the close."""
+def _each_cycle_while_open(
+    deps: Deps, one_cycle: Callable[[], None], *, run_again: str, nothing: str, ended: str
+) -> int:
+    """Call ``one_cycle`` once a cycle while the market is open; wait for the open, stop after the close. The three
+    texts finish the lines said when it cannot start, has nothing to do today, and has reached the close."""
     today = deps.clock().astimezone(_IST).date()
     if not any(day.year == today.year for day in deps.holidays.get("NSE", ())):
         _say(f"No NSE holiday is listed for {today.year} in {deps.holidays_path}: "
-             "add the exchange's list, then run record again.")
+             f"add the exchange's list, then {run_again}.")
         return 2
     calendar = MarketCalendar(dict(deps.holidays))
     session = SESSIONS["NSE"]
@@ -89,19 +100,30 @@ def record(deps: Deps) -> int:
             local = started.astimezone(_IST)
             opens = datetime.combine(local.date(), session.open, tzinfo=_IST)
             if not calendar.is_open("NSE", opens):
-                _say(f"NSE has no trading on {local.date().isoformat()}: nothing to record.")
+                _say(f"NSE has no trading on {local.date().isoformat()}: {nothing}.")
                 return 0
             if started >= opens:
-                _say(f"NSE is closed for {local.date().isoformat()}: recording has ended.")
+                _say(f"NSE is closed for {local.date().isoformat()}: {ended}.")
                 return 0
             if not waiting_said:
                 _say(f"Waiting for the market to open at {session.open:%H:%M} IST.")
                 waiting_said = True
             deps.sleep(min((opens - started).total_seconds(), _LONGEST_WAIT_SECONDS))
             continue
-        _record_once(deps)
+        one_cycle()
         elapsed = (deps.clock() - started).total_seconds()
         deps.sleep(max(0.0, deps.settings.cycle_seconds - elapsed))
+
+
+# --- record -------------------------------------------------------------------------------------------------------
+
+
+def record(deps: Deps) -> int:
+    """Take and save one snapshot a cycle while the market is open; wait for the open, stop after the close."""
+    return _each_cycle_while_open(
+        deps, lambda: _record_once(deps),
+        run_again="run record again", nothing="nothing to record", ended="recording has ended",
+    )
 
 
 def _record_once(deps: Deps) -> None:
@@ -126,6 +148,68 @@ def _line(snap: Snapshot, settings: SignalSettings) -> str:
     return line
 
 
+# --- run ----------------------------------------------------------------------------------------------------------
+
+
+def run(deps: Deps) -> int:
+    """The dry run: decide once a cycle while the market is open, record it and print it. No alert is sent, and
+    every signal says it is not to be traded."""
+    cycle = CycleDeps(
+        data=deps.data, events=deps.events, store=deps.store, calendar=MarketCalendar(dict(deps.holidays)),
+        clock=deps.clock, settings=deps.settings, kill_flag=deps.kill_flag, alerts_ok=lambda: True, dry_run=True,
+    )
+    printer = _DecisionPrinter()
+
+    def decide() -> None:
+        try:
+            printer.show(run_cycle(cycle))
+        except Exception as error:  # run_cycle records its own failures; this is for whatever is left
+            _say(f"{_india_time(deps.clock())}  cycle failed: {type(error).__name__}")
+
+    return _each_cycle_while_open(
+        deps, decide, run_again="start run again", nothing="nothing to decide", ended="the dry run has ended",
+    )
+
+
+class _DecisionPrinter:
+    """Prints each signal, and each "no trade" that differs from the line before it."""
+
+    def __init__(self) -> None:
+        self._last_no_trade: Optional[str] = None  # the reason, while nothing else has been printed since
+
+    def show(self, decision: Decision) -> None:
+        if decision.signal is not None:
+            _say(_signal_text(decision.signal, decision.reason))
+            self._last_no_trade = None
+        elif not decision.recorded or decision.reason != self._last_no_trade:
+            _say(f"{_india_time(decision.at)}  no trade: {decision.reason}")
+            self._last_no_trade = decision.reason if decision.recorded else None
+
+
+def _signal_text(signal: Signal, reason: str) -> str:
+    """A published or blocked signal as the owner reads it. ``reason`` is the decision's: why it was blocked."""
+    kind = "CE" if signal.direction == "UP" else "PE"
+    wrong = "<" if signal.direction == "UP" else ">"
+    lines = ["DRY RUN, do not trade"] if signal.dry_run else []
+    lines += [
+        f"SIGNAL {signal.signal_id}  {signal.kind} {_india_time(signal.created_at)}  "
+        f"valid until {_india_time(signal.valid_until)}   evidence: {signal.evidence}",
+        f"NIFTY {signal.expiry:%d-%b} {_level(signal.strike)} {kind}   "
+        f"{signal.side} {signal.quantity // signal.lot_size} lot ({signal.quantity})   "
+        f"limit {signal.limit:.2f}   stop {signal.stop:.2f}   target {signal.target:.2f}",
+        f"Full premium {signal.premium_total:.2f} + costs   Loss at stop {signal.loss_at_stop:.2f} + costs   "
+        f"Exit by {signal.time_stop.astimezone(_IST):%H:%M}   Wrong if NIFTY {wrong} {_level(signal.invalidation)}",
+    ]
+    if signal.kind == "blocked":
+        lines.append(f"Blocked, do not buy: {reason}")
+    return "\n".join(lines)
+
+
+def _level(value: float) -> str:
+    """A strike or an index level: without decimals when it has none."""
+    return f"{value:.2f}".removesuffix(".00")
+
+
 def _one_line(text: str) -> str:
     return " ".join(text.split())
 
@@ -142,6 +226,7 @@ def _say(text: str) -> None:
 
 _COMMANDS: dict[str, tuple[Callable[[Deps], int], str]] = {
     "record": (record, "save a snapshot of the NIFTY option market every cycle while it is open"),
+    "run": (run, "dry run: decide every cycle while the market is open, record and print it; do not trade it"),
 }
 
 

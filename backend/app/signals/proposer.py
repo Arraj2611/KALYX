@@ -72,6 +72,15 @@ def propose(
     return reason  # with both sides unusable, that of the later breakout
 
 
+def candles_stale(candles: Sequence[Candle], now: datetime, settings: SignalSettings) -> bool:
+    """Whether, at ``now`` in a session, the candle feed has stopped: more than 10 minutes since the latest
+    completed candle of the regular session ended, counted from today's open at the earliest."""
+    opened = datetime.combine(now.astimezone(_IST).date(), SESSION_OPEN, tzinfo=_IST)
+    completed = completed_candles(regular_session(candles), now, settings.candle_settle_seconds)
+    latest_end = max([opened, *(candle.start + CANDLE_LENGTH for candle in completed)])
+    return now - latest_end > _STALE_AFTER
+
+
 def baseline(proposal: Proposal, index_price: float, day: date, seed: int) -> Proposal:
     """The proposal's pair: a side picked at random, wrong the same number of index points away from
     ``index_price``. The side depends only on ``day``, the proposal's direction and ``seed``, in any process."""
