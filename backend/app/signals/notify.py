@@ -22,7 +22,12 @@ DRY_RUN = "DRY RUN, do not trade"
 
 _IST = ZoneInfo("Asia/Kolkata")
 _OWN_FILL = "This is based on the system's own fill, not on a price you reported."
-_CANCEL_STOP = "Once you have sold, cancel your stop order at the broker."
+# The only wording that asks for a sale. The owner may hold nothing (never bought, or the stop order already sold),
+# and selling an option that is not held opens a short position with an open-ended loss.
+_SELL_IF_HELD = (
+    "If you still hold it (check that your stop order has not filled): cancel your stop order, then sell.\n"
+    "If you do not hold it, do NOT sell."
+)
 _TEST_MESSAGE = "KALYX signal wing: test message. Alerts reach this chat."
 
 
@@ -82,14 +87,14 @@ def signal_text(signal: Signal, reason: str = "") -> str:
     if kind not in ("CE", "PE"):
         kind = "CE" if signal.direction == "UP" else "PE"
     lines = [
-        f"SIGNAL {signal.signal_id}  {signal.kind} {india_time(signal.created_at)}  "
-        f"valid until {india_time(signal.valid_until)}   evidence: {signal.evidence}",
+        f"SIGNAL {signal.signal_id}  {signal.kind} {india_time(signal.created_at)} IST  "
+        f"valid until {india_time(signal.valid_until)} IST   evidence: {signal.evidence}",
         f"NIFTY {signal.expiry:%d-%b} {_level(signal.strike)} {kind}   "
         f"{signal.side} {signal.quantity // signal.lot_size} lot ({signal.quantity})   "
         f"limit {signal.limit:.2f}   stop {signal.stop:.2f}   target {signal.target:.2f}",
         f"Symbol {signal.symbol}",
         f"Full premium {signal.premium_total:.2f} + costs   Loss at stop {signal.loss_at_stop:.2f} + costs   "
-        f"Exit by {_exit_time(signal)}   Wrong if NIFTY {_wrong_side(signal)} {_level(signal.invalidation)}",
+        f"Exit by {_exit_time(signal)} IST   Wrong if NIFTY {_wrong_side(signal)} {_level(signal.invalidation)}",
     ]
     if signal.kind != "published":
         held_back = f"{signal.kind.capitalize()}, do not buy"
@@ -105,8 +110,9 @@ def msg_signal(sig: Signal) -> str:
 
 # --- what happens afterwards --------------------------------------------------------------------------------------
 #
-# ``system_fill`` says the alert follows the price the system took for itself, because the owner reported none.
-# ``level`` is the owner's own stop or target, where it replaces the signal's.
+# ``at`` is when the price shown was seen: a message can be read late. ``system_fill`` says the alert follows the
+# price the system took for itself, because the owner reported none. ``level`` is the owner's own stop or target,
+# where it replaces the signal's.
 
 
 def msg_expired(sig: Signal) -> str:
@@ -115,40 +121,43 @@ def msg_expired(sig: Signal) -> str:
         f"EXPIRED {sig.signal_id}: {sig.symbol}",
         f"Do not buy. The limit of {sig.limit:.2f} was valid until {india_time(sig.valid_until)} IST.",
         "If your buy order is still waiting at the broker, cancel it.",
+        # The system samples prices, so an order can fill without it seeing, and nothing watches that position.
+        f"If your order already filled, this system is NOT watching it: keep your stop order at {sig.stop:.2f} "
+        f"and close it by {_exit_time(sig)} IST.",
     )
 
 
-def msg_target(sig: Signal, price: float, *, level: Optional[float] = None, system_fill: bool = False) -> str:
+def msg_target(
+    sig: Signal, price: float, at: datetime, *, level: Optional[float] = None, system_fill: bool = False
+) -> str:
     target = sig.target if level is None else level
     return _about(
         sig,
         f"TARGET reached {sig.signal_id}: {sig.symbol}",
-        f"Best buy price {price:.2f}, target {target:.2f}. Sell now.",
-        _CANCEL_STOP,
-        *_basis(system_fill),
+        f"{_bid(price, at)} Target {target:.2f}.",
+        *_sell_if_held(system_fill),
     )
 
 
-def msg_stop(sig: Signal, price: float, *, level: Optional[float] = None, system_fill: bool = False) -> str:
+def msg_stop(
+    sig: Signal, price: float, at: datetime, *, level: Optional[float] = None, system_fill: bool = False
+) -> str:
     stop = sig.stop if level is None else level
     return _about(
         sig,
         f"STOP reached {sig.signal_id}: {sig.symbol}",
-        f"Best buy price {price:.2f}, stop {stop:.2f}.",
-        # Selling again after the broker's stop order has sold would leave the owner short.
-        "Check at the broker that your stop order has filled. If it has not, cancel it and sell now.",
-        *_basis(system_fill),
+        f"{_bid(price, at)} Stop {stop:.2f}.",
+        *_sell_if_held(system_fill),
     )
 
 
-def msg_invalidated(sig: Signal, index: float, *, system_fill: bool = False) -> str:
+def msg_invalidated(sig: Signal, index: float, at: datetime, *, system_fill: bool = False) -> str:
     return _about(
         sig,
         f"INDEX LEVEL broken {sig.signal_id}: {sig.symbol}",
-        f"NIFTY is at {_level(index)}. The signal is wrong if NIFTY {_wrong_side(sig)} {_level(sig.invalidation)}. "
-        "Sell now.",
-        _CANCEL_STOP,
-        *_basis(system_fill),
+        f"NIFTY was {_level(index)} as of {india_time(at)} IST. "
+        f"The signal is wrong if NIFTY {_wrong_side(sig)} {_level(sig.invalidation)}.",
+        *_sell_if_held(system_fill),
     )
 
 
@@ -161,15 +170,17 @@ def msg_time_warning(sig: Signal, *, system_fill: bool = False) -> str:
     )
 
 
-def msg_time_exit(sig: Signal, price: Optional[float] = None, *, system_fill: bool = False) -> str:
-    """``price`` is the best buy price, or ``None`` when there is no usable one."""
-    seen = "There is no usable price." if price is None else f"Best buy price {price:.2f}."
+def msg_time_exit(
+    sig: Signal, price: Optional[float] = None, at: Optional[datetime] = None, *, system_fill: bool = False
+) -> str:
+    """``price`` is the bid and ``at`` when it was seen. Without both, the message says there is no usable price."""
+    seen = "There is no usable price." if price is None or at is None else _bid(price, at)
     return _about(
         sig,
         f"TIME EXIT {sig.signal_id}: {sig.symbol}",
-        f"The exit time, {_exit_time(sig)} IST, has come. Sell now. {seen}",
-        _CANCEL_STOP,
-        *_basis(system_fill),
+        f"The exit time, {_exit_time(sig)} IST, has come.",
+        seen,
+        *_sell_if_held(system_fill),
     )
 
 
@@ -209,13 +220,16 @@ def msg_kill_on() -> str:
 
 
 def msg_owner_levels(sig: Signal, price: float, stop: float, target: float) -> str:
-    """The levels worked out from the price the owner reported paying."""
+    """The levels worked out from the price the owner reported paying. A dry run asks for no order."""
+    order = () if sig.dry_run else (
+        f"Set your own stop order with the broker at {stop:.2f}. If you already placed one at another price, "
+        "change it; do not add a second.",
+    )
     return _about(
         sig,
         f"YOUR LEVELS {sig.signal_id}: {sig.symbol}",
         f"Reported buy {price:.2f}   stop {stop:.2f}   target {target:.2f}",
-        f"Set your own stop order with the broker at {stop:.2f}. If you already placed one at another price, "
-        "change it; do not add a second.",
+        *order,
         f"Exit by {_exit_time(sig)} IST   Wrong if NIFTY {_wrong_side(sig)} {_level(sig.invalidation)}",
     )
 
@@ -229,6 +243,17 @@ def india_time(moment: datetime) -> str:
 
 def _exit_time(sig: Signal) -> str:
     return f"{sig.time_stop.astimezone(_IST):%H:%M}"
+
+
+def _bid(price: float, at: datetime) -> str:
+    return f"Buyers are bidding {price:.2f} as of {india_time(at)} IST."
+
+
+def _sell_if_held(system_fill: bool) -> tuple[str, ...]:
+    """How every exit alert ends."""
+    if not system_fill:
+        return (_SELL_IF_HELD,)
+    return (_SELL_IF_HELD, f"{_OWN_FILL} If you did not buy, do nothing.")
 
 
 def _wrong_side(sig: Signal) -> str:

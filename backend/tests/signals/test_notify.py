@@ -18,6 +18,12 @@ from app.signals.store import Signal
 
 BACKEND = Path(__file__).resolve().parents[2]
 BANNER = "DRY RUN, do not trade"
+SELL_IF_HELD = [
+    "If you still hold it (check that your stop order has not filled): cancel your stop order, then sell.",
+    "If you do not hold it, do NOT sell.",
+]
+OWN_FILL = ("This is based on the system's own fill, not on a price you reported. "
+            "If you did not buy, do nothing.")
 TOKEN = "123456789:AAH-made_up-token-for-tests"
 _REAL_CLIENT = httpx.AsyncClient
 
@@ -39,6 +45,7 @@ def signal(**changed) -> Signal:
     return Signal(**values)
 
 
+SEEN = utc(5, 32, 3)  # 11:02:03 IST: when a price was seen
 PUT = dict(direction="DOWN", symbol="NIFTY26D0125600PE", strike=25600.0, invalidation=25680.0,
            signal_id="20261127-1101-03")
 
@@ -70,10 +77,10 @@ def test_signal_message_has_symbol_limit_stop_target_both_losses_exit_time_unpro
     text = notify.msg_signal(signal())
 
     assert text.splitlines() == [
-        "SIGNAL 20261127-0936-01  published 09:36:30  valid until 09:39:30   evidence: UNPROVEN",
+        "SIGNAL 20261127-0936-01  published 09:36:30 IST  valid until 09:39:30 IST   evidence: UNPROVEN",
         "NIFTY 01-Dec 25800 CE   BUY 1 lot (65)   limit 140.55   stop 91.35   target 238.95",
         "Symbol NIFTY26D0125800CE",
-        "Full premium 9135.75 + costs   Loss at stop 3198.00 + costs   Exit by 15:10   Wrong if NIFTY < 25610",
+        "Full premium 9135.75 + costs   Loss at stop 3198.00 + costs   Exit by 15:10 IST   Wrong if NIFTY < 25610",
         "After you buy, place your own stop order with the broker at 91.35",
     ]
     assert "place your own stop order with the broker at 91.35" in text
@@ -109,45 +116,48 @@ def test_a_signal_that_is_not_published_says_do_not_buy_and_asks_for_no_stop_ord
 # --- the other messages -------------------------------------------------------------------------------------------
 
 
-def test_expired_says_not_to_buy_and_when_it_ran_out():
-    text = notify.msg_expired(signal())
-
-    for part in ("20261127-0936-01", "NIFTY26D0125800CE", "Do not buy", "140.55", "09:39:30 IST", "cancel"):
-        assert part in text
-
-
-def test_target_gives_the_price_and_the_level_and_says_to_cancel_the_stop_order():
-    text = notify.msg_target(signal(), 239.4)
-
-    for part in ("TARGET", "20261127-0936-01", "NIFTY26D0125800CE", "239.40", "238.95", "Sell",
-                 "cancel your stop order"):
-        assert part in text
-    assert "system's own fill" not in text
+def test_expired_says_not_to_buy_and_what_to_do_if_the_order_filled_unseen():
+    assert notify.msg_expired(signal()).splitlines() == [
+        "EXPIRED 20261127-0936-01: NIFTY26D0125800CE",
+        "Do not buy. The limit of 140.55 was valid until 09:39:30 IST.",
+        "If your buy order is still waiting at the broker, cancel it.",
+        "If your order already filled, this system is NOT watching it: keep your stop order at 91.35 "
+        "and close it by 15:10 IST.",
+    ]
 
 
-def test_stop_gives_the_price_and_the_level_and_says_to_check_the_broker_order():
-    text = notify.msg_stop(signal(), 90.8)
+def test_target_alert_in_full():
+    assert notify.msg_target(signal(), 239.4, SEEN).splitlines() == [
+        "TARGET reached 20261127-0936-01: NIFTY26D0125800CE",
+        "Buyers are bidding 239.40 as of 11:02:03 IST. Target 238.95.",
+        *SELL_IF_HELD,
+    ]
 
-    for part in ("STOP", "20261127-0936-01", "NIFTY26D0125800CE", "90.80", "91.35", "stop order has filled"):
-        assert part in text
+
+def test_stop_alert_in_full():
+    assert notify.msg_stop(signal(), 90.8, SEEN).splitlines() == [
+        "STOP reached 20261127-0936-01: NIFTY26D0125800CE",
+        "Buyers are bidding 90.80 as of 11:02:03 IST. Stop 91.35.",
+        *SELL_IF_HELD,
+    ]
 
 
 @pytest.mark.parametrize("build", [notify.msg_target, notify.msg_stop])
 def test_the_owners_own_level_replaces_the_signals(build):
-    text = build(signal(), 150.0, level=149.5)
+    text = build(signal(), 150.0, SEEN, level=149.5)
 
     assert "149.50" in text and "238.95" not in text and "91.35" not in text
 
 
 @pytest.mark.parametrize("change, side", [({}, "<"), (PUT, ">")])
-def test_invalidated_gives_the_index_and_the_level(change, side):
+def test_invalidated_alert_in_full(change, side):
     made = signal(**change)
 
-    text = notify.msg_invalidated(made, 25609.5)
-
-    for part in (made.signal_id, made.symbol, "25609.50", f"{side} {made.invalidation:.0f}", "Sell",
-                 "cancel your stop order"):
-        assert part in text
+    assert notify.msg_invalidated(made, 25609.5, SEEN).splitlines() == [
+        f"INDEX LEVEL broken {made.signal_id}: {made.symbol}",
+        f"NIFTY was 25609.50 as of 11:02:03 IST. The signal is wrong if NIFTY {side} {made.invalidation:.0f}.",
+        *SELL_IF_HELD,
+    ]
 
 
 def test_time_warning_names_the_exit_time_in_india():
@@ -157,26 +167,49 @@ def test_time_warning_names_the_exit_time_in_india():
         assert part in text
 
 
-def test_time_exit_says_to_sell_now_with_the_price_if_there_is_one():
-    text = notify.msg_time_exit(signal(), 120.0)
-    for part in ("TIME EXIT", "20261127-0936-01", "NIFTY26D0125800CE", "15:10 IST", "Sell", "120.00",
-                 "cancel your stop order"):
-        assert part in text
+def test_time_exit_alert_in_full_with_the_price_if_there_is_one():
+    head = [
+        "TIME EXIT 20261127-0936-01: NIFTY26D0125800CE",
+        "The exit time, 15:10 IST, has come.",
+    ]
 
-    unpriced = notify.msg_time_exit(signal())
-    assert "no usable price" in unpriced and "Sell" in unpriced
+    assert notify.msg_time_exit(signal(), 120.0, utc(9, 40, 2)).splitlines() == [
+        *head, "Buyers are bidding 120.00 as of 15:10:02 IST.", *SELL_IF_HELD]
+    assert notify.msg_time_exit(signal()).splitlines() == [*head, "There is no usable price.", *SELL_IF_HELD]
 
 
-@pytest.mark.parametrize("make", [
-    lambda s, **kw: notify.msg_target(s, 240.0, **kw),
-    lambda s, **kw: notify.msg_stop(s, 90.0, **kw),
-    lambda s, **kw: notify.msg_invalidated(s, 25600.0, **kw),
-    notify.msg_time_warning,
-    notify.msg_time_exit,
-])
-def test_an_alert_on_the_systems_fill_says_so(make):
-    assert "based on the system's own fill" in make(signal(), system_fill=True)
-    assert "system's own fill" not in make(signal())
+@pytest.mark.parametrize("price, at", [(120.0, None), (None, SEEN)])
+def test_a_price_is_never_shown_without_its_time(price, at):
+    text = notify.msg_time_exit(signal(), price, at)
+
+    assert "There is no usable price." in text and "120.00" not in text
+
+
+EXIT_ALERTS = [
+    lambda s, **kw: notify.msg_target(s, 240.0, SEEN, **kw),
+    lambda s, **kw: notify.msg_stop(s, 90.0, SEEN, **kw),
+    lambda s, **kw: notify.msg_invalidated(s, 25600.0, SEEN, **kw),
+    lambda s, **kw: notify.msg_time_exit(s, 120.0, SEEN, **kw),
+    lambda s, **kw: notify.msg_time_exit(s, **kw),
+]
+
+
+@pytest.mark.parametrize("make", EXIT_ALERTS)
+@pytest.mark.parametrize("system_fill", [False, True])
+def test_an_exit_alert_tells_only_a_holder_to_sell(make, system_fill):
+    text = make(signal(), system_fill=system_fill)
+
+    assert text.splitlines()[-2 - system_fill:] == SELL_IF_HELD + ([OWN_FILL] if system_fill else [])
+    rest = text
+    for line in SELL_IF_HELD:
+        rest = rest.replace(line, "")
+    # No other line tells the owner to sell, and none puts selling before cancelling the stop order.
+    assert "sell" not in rest.lower() and "Once you have sold" not in text and "Best buy" not in text
+
+
+def test_a_time_warning_on_the_systems_fill_says_so():
+    assert "based on the system's own fill" in notify.msg_time_warning(signal(), system_fill=True)
+    assert "system's own fill" not in notify.msg_time_warning(signal())
 
 
 def test_data_lost_says_to_manage_the_position_yourself():
@@ -228,10 +261,17 @@ def test_owner_levels_give_the_reported_price_stop_and_target():
     assert "91.35" not in text and "238.95" not in text
 
 
+def test_owner_levels_of_a_dry_run_signal_ask_for_no_stop_order():
+    text = notify.msg_owner_levels(signal(dry_run=True), 150.0, 97.5, 255.0)
+
+    assert text.startswith(BANNER) and "stop 97.50" in text and "target 255.00" in text
+    assert "stop order" not in text
+
+
 def every_message(made: Signal) -> list[str]:
     return [
-        notify.msg_signal(made), notify.msg_expired(made), notify.msg_target(made, 240.0),
-        notify.msg_stop(made, 90.0), notify.msg_invalidated(made, 25600.0), notify.msg_time_warning(made),
+        notify.msg_signal(made), notify.msg_expired(made), notify.msg_target(made, 240.0, SEEN),
+        notify.msg_stop(made, 90.0, SEEN), notify.msg_invalidated(made, 25600.0, SEEN), notify.msg_time_warning(made),
         notify.msg_time_exit(made), notify.msg_data_lost(made), notify.msg_data_back(made),
         notify.msg_owner_levels(made, 150.0, 97.5, 255.0),
     ]

@@ -735,10 +735,10 @@ def test_run_prints_a_published_signal_in_full(tmp_path, capsys):
 
     assert capsys.readouterr().out.splitlines() == [
         "DRY RUN, do not trade",
-        "SIGNAL 20261127-0936-01  published 09:36:30  valid until 09:39:30   evidence: UNPROVEN",
+        "SIGNAL 20261127-0936-01  published 09:36:30 IST  valid until 09:39:30 IST   evidence: UNPROVEN",
         "NIFTY 01-Dec 25800 CE   BUY 1 lot (65)   limit 140.55   stop 91.35   target 238.95",
         "Symbol NIFTY26D0125800CE",
-        "Full premium 9135.75 + costs   Loss at stop 3198.00 + costs   Exit by 15:10   Wrong if NIFTY < 25620",
+        "Full premium 9135.75 + costs   Loss at stop 3198.00 + costs   Exit by 15:10 IST   Wrong if NIFTY < 25620",
         "Stopped.",
     ]
     assert [s.dry_run for s in dry.wing.signals()] == [True, True]  # the baseline is stored and not printed
@@ -755,7 +755,7 @@ def test_run_prints_a_blocked_signal_and_says_not_to_buy(tmp_path, capsys):
     lines = capsys.readouterr().out.splitlines()
     assert lines[:2] == [
         "DRY RUN, do not trade",
-        "SIGNAL 20261127-0941-01  blocked 09:41:30  valid until 09:44:30   evidence: UNPROVEN",
+        "SIGNAL 20261127-0941-01  blocked 09:41:30 IST  valid until 09:44:30 IST   evidence: UNPROVEN",
     ]
     assert lines[2].startswith("NIFTY 01-Dec 25600 PE   BUY 1 lot (65)   limit 140.55")
     assert lines[3] == "Symbol NIFTY26D0125600PE"
