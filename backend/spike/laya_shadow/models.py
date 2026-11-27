@@ -73,6 +73,8 @@ class ShadowInference(Base):
     ret_1d: Mapped[Optional[float]] = mapped_column(Float)
     material: Mapped[Optional[bool]] = mapped_column(Boolean)
     off_hours: Mapped[Optional[bool]] = mapped_column(Boolean)
+    # the label hour ran past a close, so the return includes an overnight move; NULL on rows labeled before this
+    crosses_close: Mapped[Optional[bool]] = mapped_column(Boolean)
     fill_attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     unfillable: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     outcome_filled_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))

@@ -10,6 +10,7 @@ from laya_shadow.outcomes import (
     adjusted_return,
     align_t0,
     forward_return,
+    label_window,
     materiality_threshold,
 )
 
@@ -171,3 +172,106 @@ def test_off_hours_flag_set_for_after_close_headline():
     with factory() as s:
         row = s.query(ShadowInference).one()
     assert row.off_hours is True and row.ret_1h == pytest.approx(104 / 100 - 1)
+
+
+# ---- headlines whose label hour runs past the close ------------------------------------------------------------
+# 2026-09-01 is a Tuesday. Sessions: 25 quarter-hour bars, 09:15 to 15:15 IST (03:45 to 09:45 UTC).
+
+TUE, WED, THU = utc(2026, 9, 1, 3, 45), utc(2026, 9, 2, 3, 45), utc(2026, 9, 3, 3, 45)
+
+
+def _bars(*opens):
+    return pd.DatetimeIndex([day + timedelta(minutes=15 * k) for day in opens for k in range(25)])
+
+
+@pytest.mark.parametrize(
+    ("t0", "expected"),
+    [
+        # 10:40 IST: the whole hour is in the session
+        (utc(2026, 9, 1, 5, 10), (utc(2026, 9, 1, 5, 10), utc(2026, 9, 1, 6, 10), False)),
+        # 14:15 IST: ends exactly on the last bar, still in the session
+        (utc(2026, 9, 1, 8, 45), (utc(2026, 9, 1, 8, 45), utc(2026, 9, 1, 9, 45), False)),
+        # 14:37 IST: 7 minutes are left over after the 15:30 close and run from the next open
+        (utc(2026, 9, 1, 9, 7), (utc(2026, 9, 1, 9, 7), utc(2026, 9, 2, 3, 52), True)),
+        # 14:20 IST: ends 15:20, after the last bar but before the close: priced at the next open
+        (utc(2026, 9, 1, 8, 50), (utc(2026, 9, 1, 8, 50), utc(2026, 9, 2, 3, 45), True)),
+        # 15:20 IST: no price at or after it that day, so the hour starts at the next open
+        (utc(2026, 9, 1, 9, 50), (utc(2026, 9, 2, 3, 45), utc(2026, 9, 2, 4, 45), True)),
+    ],
+    ids=["mid-day", "ends-on-last-bar", "carried", "ends-before-close", "after-last-bar"],
+)
+def test_label_window_carries_the_rest_of_the_hour_into_the_next_session(t0, expected):
+    assert label_window(t0, _bars(TUE, WED)) == expected
+
+
+def test_label_window_moves_a_holiday_to_the_next_session():
+    # Wednesday has no bars (a holiday align_t0 does not know about)
+    assert label_window(WED, _bars(TUE, THU)) == (THU, THU + timedelta(hours=1), False)
+
+
+@pytest.mark.parametrize("t0", [utc(2026, 9, 2, 9, 7), utc(2026, 9, 2, 9, 50), THU],
+                         ids=["rest-of-hour", "start", "no-bars-that-day-yet"])
+def test_label_window_waits_when_the_next_session_is_not_in_the_bars_yet(t0):
+    assert label_window(t0, _bars(TUE, WED)) is None
+
+
+def test_label_window_leaves_a_time_older_than_the_bars_alone():
+    old = utc(2026, 8, 3, 9, 7)
+    assert label_window(old, _bars(TUE, WED)) == (old, old + timedelta(hours=1), False)
+
+
+def _late_fixture(published, days=(TUE, WED), attempts=0):
+    stock_h, index_h, _ = _history(30)
+    idx = _bars(*days)
+    stock_q = pd.Series([100.0 + k for k in range(len(idx))], index=idx)
+    index_q = pd.Series(100.0, index=idx)
+    factory = make_session_factory("sqlite://")
+    _row(factory, published)
+    with factory() as s:
+        s.query(ShadowInference).one().fill_attempts = attempts
+        s.commit()
+    return factory, _fetcher(stock_h, index_h, stock_q, index_q)
+
+
+def _only_row(factory):
+    with factory() as s:
+        return s.query(ShadowInference).one()
+
+
+def test_a_late_headline_on_its_last_attempt_is_filled_and_marked():
+    factory, fetcher = _late_fixture(utc(2026, 9, 1, 9, 7), attempts=2)  # 14:37 IST
+    counts = fill_pending(factory, fetcher, SYMBOLS, utc(2026, 9, 5, 12, 0))
+    row = _only_row(factory)
+    assert counts["filled"] == 1 and row.unfillable is False
+    assert row.crosses_close is True and row.off_hours is False
+    # first bar at or after 14:37 is 14:45 (bar 22); the hour ends 09:22 next day -> 09:30 bar (bar 26)
+    assert row.ret_1h == pytest.approx(126 / 122 - 1)
+
+
+def test_a_headline_in_the_last_minutes_is_labeled_from_the_next_open_with_no_end_of_day_return():
+    factory, fetcher = _late_fixture(utc(2026, 9, 1, 9, 50))  # 15:20 IST
+    fill_pending(factory, fetcher, SYMBOLS, utc(2026, 9, 5, 12, 0))
+    row = _only_row(factory)
+    assert row.crosses_close is True and row.off_hours is True
+    assert row.ret_1h == pytest.approx(129 / 125 - 1)
+
+
+def test_a_late_headline_is_not_charged_an_attempt_before_the_next_session_has_prices():
+    factory, fetcher = _late_fixture(utc(2026, 9, 1, 9, 7), days=(TUE,), attempts=2)
+    counts = fill_pending(factory, fetcher, SYMBOLS, utc(2026, 9, 5, 12, 0))
+    row = _only_row(factory)
+    assert counts["no_data"] == 1 and row.fill_attempts == 2 and row.unfillable is False
+
+
+def test_a_headline_just_before_the_last_bar_gets_no_zero_end_of_day_return():
+    factory, fetcher = _late_fixture(utc(2026, 9, 1, 9, 35))  # 15:05 IST: first price is the 15:15 bar itself
+    fill_pending(factory, fetcher, SYMBOLS, utc(2026, 9, 5, 12, 0))
+    row = _only_row(factory)
+    assert row.ret_1h is not None and row.ret_eod is None
+
+
+def test_an_in_session_headline_is_marked_as_not_crossing():
+    factory, fetcher = _late_fixture(utc(2026, 9, 1, 5, 10))
+    fill_pending(factory, fetcher, SYMBOLS, utc(2026, 9, 5, 12, 0))
+    row = _only_row(factory)
+    assert row.crosses_close is False and row.ret_eod == pytest.approx(124 / 106 - 1)

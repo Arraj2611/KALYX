@@ -13,6 +13,7 @@ import pandas as pd
 IST = ZoneInfo("Asia/Kolkata")
 SESSION_OPEN = time(9, 15)
 SESSION_CLOSE = time(15, 30)
+BAR = timedelta(minutes=15)  # spacing of the fine bars that make up a session calendar
 
 
 def align_t0(published_at_utc: datetime) -> datetime:
@@ -35,6 +36,45 @@ def next_session_time(t0_utc: datetime) -> datetime:
     while day.weekday() >= 5:
         day += timedelta(days=1)
     return datetime.combine(day, ist.timetz()).astimezone(timezone.utc)
+
+
+def label_window(
+    t0_utc: datetime, bars: pd.DatetimeIndex, horizon: timedelta = timedelta(hours=1)
+) -> Optional[tuple[datetime, datetime, bool]]:
+    """(start, end, crosses_close) of the label window, using the 15m bar starts as the session calendar.
+
+    Prices are bar opens, so a window ending after a day's last bar cannot be priced that day. The time left over
+    after the close then runs from the next session's first bar, and the window is marked as crossing a close: its
+    return includes the overnight move. A headline after the last bar starts at the next session's open (also
+    marked); a day with no bars (a holiday) moves to the next session unmarked, like any off-hours headline.
+
+    None means the bars do not reach far enough yet. A time older than the bars is returned unchanged.
+    """
+    window = (t0_utc, t0_utc + horizon, False)
+    if len(bars) == 0:
+        return window
+    days = bars.tz_convert(IST).date
+    day = t0_utc.astimezone(IST).date()
+    if day < days[0]:
+        return window
+    today = bars[days == day]
+    start, crosses = t0_utc, False
+    if len(today) == 0 or pd.Timestamp(t0_utc) > today[-1]:
+        later = bars[days > day]
+        if len(later) == 0:
+            return None
+        crosses = len(today) > 0
+        start = later[0].to_pydatetime()
+        day = start.astimezone(IST).date()
+        today = bars[days == day]
+    end = start + horizon
+    if pd.Timestamp(end) <= today[-1]:
+        return start, end, crosses
+    later = bars[days > day]
+    if len(later) == 0:
+        return None
+    left_over = max(end - (today[-1].to_pydatetime() + BAR), timedelta(0))
+    return start, later[0].to_pydatetime() + left_over, True
 
 
 def _price_at(prices: pd.Series, ts: datetime, tol: pd.Timedelta) -> Optional[float]:

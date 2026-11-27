@@ -2,7 +2,8 @@
 
 Rows that share a symbol and an aligned t0 share one outcome, so confidence intervals resample whole
 clusters and the sample-size gate also counts clusters. In-session and off-hours headlines are reported
-separately (off-hours headlines are labeled from the volatile opening hour and miss the overnight gap).
+separately (off-hours headlines are labeled from the volatile opening hour and miss the overnight gap). Headlines
+whose label hour carried over a close are reported on their own and kept out of the verdict.
 
 Run:  python -m laya_shadow.evaluate
 """
@@ -46,14 +47,33 @@ def _reading_gain(rows: list[dict], clusters: list) -> str:
     )
 
 
+def _carried_line(rows: list[dict]) -> str:
+    """Rows whose label hour crossed a close: counted and scored on their own, never mixed into the verdict."""
+    y = np.array([int(r["material"]) for r in rows])
+    line = f"Carried over a close, not in the figures above: n={len(rows)}, material rate {y.mean():.3f}"
+    if len(rows) < 50 or len(set(y)) < 2:
+        return line + " (fewer than 50 rows or one class, not scored)"
+    return line + (
+        f", Laya AUROC {auroc(y, [r['answers']['material'] for r in rows]):.3f}"
+        f"  FinBERT |polarity| {auroc(y, [abs(r['finbert_polarity']) for r in rows]):.3f}"
+    )
+
+
 def evaluate_rows(rows: list[dict]) -> tuple[str, str]:
-    """rows: dicts with material, cluster, off_hours, answers, finbert_polarity (+ finbert_probs), latency_ms, ret_*."""
+    """rows: dicts with material, cluster, off_hours, answers, finbert_polarity (+ finbert_probs), latency_ms, ret_*.
+
+    Rows with ``crosses_close`` are left out of every figure and the verdict: their returns include an overnight move
+    while the materiality threshold comes from intraday hours, so they are material far more often.
+    """
+    carried = [r for r in rows if r.get("crosses_close")]
+    rows = [r for r in rows if not r.get("crosses_close")]
+    tail = [_carried_line(carried)] if carried else []
     n = len(rows)
     y = np.array([int(r["material"]) for r in rows])
     n_clusters = len({r.get("cluster", i) for i, r in enumerate(rows)})
     lines = [f"Labeled headlines: {n}   independent clusters: {n_clusters}   material rate: {y.mean():.3f}" if n else "Labeled headlines: 0"]
     if n == 0 or len(set(y)) < 2:
-        lines += ["Only one class present: no AUROC possible.", "VERDICT: insufficient_data"]
+        lines += ["Only one class present: no AUROC possible.", *tail, "VERDICT: insufficient_data"]
         return "\n".join(lines), "insufficient_data"
 
     clusters = [r.get("cluster", i) for i, r in enumerate(rows)]
@@ -107,7 +127,7 @@ def evaluate_rows(rows: list[dict]) -> tuple[str, str]:
             f"{auroc(yh, [abs(r['finbert_polarity']) for r in sub]):.3f}"
         )
     result = verdict(n, n_clusters, ci, has_promise, latency_p50)
-    lines.append(f"VERDICT: {result}")
+    lines += [*tail, f"VERDICT: {result}"]
     return "\n".join(lines), result
 
 
@@ -131,6 +151,7 @@ def main() -> None:
                 "material": r.material, "answers": r.answers, "body_answers": r.body_answers,
                 "finbert_polarity": r.finbert_polarity or 0.0,
                 "finbert_probs": r.finbert_probs, "off_hours": bool(r.off_hours),
+                "crosses_close": bool(r.crosses_close),
                 "cluster": f"{r.symbol}|{align_t0(_as_utc(r.published_at)).isoformat()}",
                 "latency_ms": r.latency_ms, "ret_15m": r.ret_15m, "ret_1h": r.ret_1h,
                 "ret_eod": r.ret_eod, "ret_1d": r.ret_1d,

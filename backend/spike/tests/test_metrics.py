@@ -131,3 +131,23 @@ def test_report_shows_what_reading_the_full_text_adds():
 def test_report_skips_reading_gain_when_too_few_bodies():
     text, _ = evaluate_rows(_rows(200, with_body=False))
     assert "Reading gain: fewer than 50 rows" in text
+
+
+def test_rows_carried_over_the_close_are_reported_apart_and_kept_out_of_the_score():
+    rows = _rows(400, with_body=False)
+    for i, row in enumerate(rows):
+        row["crosses_close"] = i >= 300
+    text, result = evaluate_rows(rows)
+    lines = text.splitlines()
+    assert lines[0].startswith("Labeled headlines: 300 ")
+    assert any(line.startswith("in-session (n=300") for line in lines)
+    assert any(line.startswith("Carried over a close, not in the figures above: n=100") for line in lines)
+    assert result == evaluate_rows(rows[:300])[1]
+    changed = [{**row, "material": True} if row["crosses_close"] else row for row in rows]
+    assert evaluate_rows(changed)[0].splitlines()[:3] == lines[:3]
+
+
+def test_only_carried_rows_gives_insufficient_data():
+    rows = [{**row, "crosses_close": True} for row in _rows(60, with_body=False)]
+    text, result = evaluate_rows(rows)
+    assert result == "insufficient_data" and "n=60" in text
