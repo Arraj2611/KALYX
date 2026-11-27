@@ -78,7 +78,10 @@ Judges: trend support | positioning support | premium support | news abstain | s
 - `get_quote` for that call returned a last price, open interest and volume. **`bid_price` and `offer_price` were
   empty**; the best buy and sell were in `depth.buy[0]` and `depth.sell[0]` (140.20 / 140.55).
 - `last_trade_time` was in epoch **seconds** (the docs say milliseconds).
-- Documented limits: live data 10 a second, 300 a minute. Intraday history: last 3 months.
+- Documented limits: live data 10 a second, 300 a minute. The older candle method keeps intraday history for 3
+  months; the newer backtesting candle method is documented as covering index and option candles, with open interest,
+  from 2020 (added 2026-11-27 after approval; not yet checked live). Candles carry no buy and sell prices, so our own
+  snapshot record is still needed.
 - The existing `GrowwAdapter` reads field names Groww does not return (`ltp`, `bid`, `ask`, `oi`, `expiry`,
   `strike`). The page where keys are made says they reset daily at 6 AM.
 
