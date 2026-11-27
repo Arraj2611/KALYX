@@ -41,6 +41,9 @@ _DOWNLOAD_TIMEOUT_SECONDS = 60
 _CHAIN_KEPT_FOR = timedelta(seconds=5)  # so strikes() and greeks() of one cycle cost one request
 _REFUSAL_LOGIN_GAP = timedelta(seconds=60)  # calls that stay refused must not log in again each time
 _ERROR_TEXT_LIMIT = 300
+# After a failed login nothing is sent to log in until this gap has passed; it doubles with each further failure.
+_FIRST_LOGIN_GAP = timedelta(seconds=5)
+_LONGEST_LOGIN_GAP = timedelta(seconds=60)
 
 _REFUSAL_CODES = {"401", "403", "GA005"}  # GA005: not authorised for this operation
 _BEARER = re.compile(r"bearer\s+[^\s'\",}\\]+", re.IGNORECASE)
@@ -51,6 +54,17 @@ _INSTRUMENT_COLUMNS = frozenset({
     "exchange", "segment", "instrument_type", "underlying_symbol", "trading_symbol", "expiry_date", "strike_price",
     "lot_size", "tick_size",
 })
+
+
+class _QuietGrowwAPI(GrowwAPI):
+    """The SDK without the changelog step of its constructor.
+
+    That step sends a request with no timeout, so it can hang for ever, and wraps stdout and stderr once more on
+    every construction until printing recurses too deep.
+    """
+
+    def _display_changelog(self) -> None:
+        pass
 
 
 class _Throttle:
@@ -96,7 +110,7 @@ class GrowwData:
         cache_dir: Path,
         clock: Clock,
         settings: SignalSettings,
-        sdk: Any = GrowwAPI,
+        sdk: Any = _QuietGrowwAPI,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self._api_key = api_key
@@ -108,6 +122,7 @@ class GrowwData:
         self._api: Any = None
         self._logged_in_at: Optional[datetime] = None
         self._refusal_login_at: Optional[datetime] = None
+        self._failed_login: Optional[tuple[datetime, timedelta, str]] = None  # when, the gap after it, why
         self._issued: list[SecretStr] = []  # every token and one-time code of this run, to remove from error text
         self._instruments: Optional[tuple[date, list[Contract]]] = None
         self._chains: dict[date, tuple[datetime, dict, dict]] = {}
@@ -130,7 +145,7 @@ class GrowwData:
             timeout=_REQUEST_TIMEOUT_SECONDS,
         ))
         with self._reading("index price"):
-            price = _price(answer["NSE_NIFTY"])
+            price = _positive(answer["NSE_NIFTY"])
             if price is None:
                 raise ValueError("no positive price")
             return price
@@ -171,13 +186,13 @@ class GrowwData:
             ask, ask_qty = _best(depth, "sell")
             return Quote(
                 symbol=symbol,
-                last_price=_price(answer["last_price"]),
+                last_price=_positive(answer["last_price"]),
                 bid=bid,
                 ask=ask,
                 bid_qty=bid_qty,
                 ask_qty=ask_qty,
-                open_interest=_amount(answer.get("open_interest")),
-                volume=_amount(answer.get("volume")),
+                open_interest=_positive(answer.get("open_interest")),
+                volume=_positive(answer.get("volume")),
                 last_trade_time=_trade_time(answer.get("last_trade_time")),
                 received_at=received_at,
             )
@@ -260,7 +275,14 @@ class GrowwData:
             return None, self._describe(what, error), _is_refusal(error)
 
     def _login(self) -> None:
-        self._api = None
+        """A new session in place of the old one, which stays as it was if this fails.
+
+        Inside the gap after a failure, that failure is raised again and nothing is sent.
+        """
+        if self._failed_login is not None:
+            failed_at, gap, problem = self._failed_login
+            if timedelta(0) <= self._now() - failed_at < gap:
+                raise DataError(problem)
         try:
             self._throttle.wait()
             started = self._now()
@@ -271,13 +293,16 @@ class GrowwData:
             if not isinstance(token, str) or not token.strip():
                 raise DataError("no access token in the answer")
             self._issued.append(SecretStr(token))
-            self._throttle.wait()  # building the SDK object sends a request too (its changelog)
             api = self._sdk(token)
         except Exception as error:
             problem = self._describe("Groww login", error)
         else:
-            self._api, self._logged_in_at = api, started
+            self._api, self._logged_in_at, self._failed_login = api, started, None
             return
+        gap = _FIRST_LOGIN_GAP
+        if self._failed_login is not None:
+            gap = min(self._failed_login[1] * 2, _LONGEST_LOGIN_GAP)
+        self._failed_login = (self._now(), gap, problem)
         # Raised outside the handler, so the original, which may hold a secret, is not attached to it.
         raise DataError(problem)
 
@@ -353,15 +378,10 @@ def _number(value: Any) -> Optional[float]:
     return number if math.isfinite(number) else None
 
 
-def _price(value: Any) -> Optional[float]:
+def _positive(value: Any) -> Optional[float]:
+    """A price, quantity, volume or open interest: Groww sends 0 where it has none, so only above 0 counts."""
     number = _number(value)
     return number if number is not None and number > 0 else None
-
-
-def _amount(value: Any) -> Optional[float]:
-    """A count such as volume: 0 is a real value, a negative one is not."""
-    number = _number(value)
-    return number if number is not None and number >= 0 else None
 
 
 def _best(depth: Any, side: str) -> tuple[Optional[float], Optional[float]]:
@@ -372,13 +392,13 @@ def _best(depth: Any, side: str) -> tuple[Optional[float], Optional[float]]:
     if levels is None or not _a(list, levels):
         return None, None
     top = _a(dict, levels[0])
-    price = _price(top.get("price"))
-    return (price, _price(top.get("quantity"))) if price is not None else (None, None)
+    price = _positive(top.get("price"))
+    return (price, _positive(top.get("quantity"))) if price is not None else (None, None)
 
 
 def _trade_time(value: Any) -> Optional[datetime]:
     """Groww sends epoch seconds although its documents say milliseconds; both are understood."""
-    stamp = _price(value)
+    stamp = _positive(value)
     if stamp is None:
         return None
     return datetime.fromtimestamp(stamp / 1000 if stamp > 10**11 else stamp, timezone.utc)
@@ -390,7 +410,7 @@ def _candle(row: Any) -> Candle:
     start = datetime.fromisoformat(_a(str, text))
     if start.utcoffset() is None:
         start = start.replace(tzinfo=_IST)
-    prices = [_price(value) for value in values]
+    prices = [_positive(value) for value in values]
     if len(prices) != 4 or None in prices:
         raise ValueError(f"candle at {text} lacks a positive open, high, low and close")
     return Candle(start.astimezone(timezone.utc), *prices)

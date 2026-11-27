@@ -37,7 +37,7 @@ class Contract:
 
 @dataclass(frozen=True)
 class Quote:
-    """One contract as quoted. ``None`` means the value was not there: a missing price is never 0."""
+    """One contract as quoted. ``None`` means the value was not there: no number here is ever 0."""
 
     symbol: str
     last_price: Optional[float]

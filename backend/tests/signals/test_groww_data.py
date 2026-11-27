@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo
 import httpx
 import pyotp
 import pytest
+import requests
 from growwapi import GrowwAPI
 from growwapi.groww.exceptions import (
     GrowwAPIAuthenticationException,
@@ -137,6 +138,7 @@ class FakeSdk:
         self.requests: list[tuple[str, datetime]] = []
         self.calls: list[tuple[str, dict]] = []
         self.token = TOKEN
+        self.built: list[str] = []  # the token of every logged-in object built
 
     def _request(self, name: str, kwargs: dict):
         self.requests.append((name, self.clock()))
@@ -153,7 +155,7 @@ class FakeSdk:
         return self.token
 
     def __call__(self, token):
-        self._request("changelog", {"token": token})  # the real constructor asks Groww for its changelog
+        self.built.append(token)  # building sends no request: the changelog step is switched off
         return _FakeApi(self)
 
 
@@ -270,11 +272,17 @@ def test_a_zero_best_price_is_not_replaced_by_the_next_level():
     assert client(quote={**QUOTE, "depth": depth}).quote("X").bid is None
 
 
-@pytest.mark.parametrize("value, expected", [(0, 0.0), (None, None), (-1, None), (math.nan, None), (math.inf, None)])
-def test_volume_and_open_interest_keep_zero_and_drop_nonsense(value, expected):
+@pytest.mark.parametrize("value", [0, 0.0, None, -1, math.nan, math.inf])
+def test_volume_and_open_interest_that_are_not_positive_are_none(value):
     q = client(quote={**QUOTE, "open_interest": value, "volume": value}).quote("X")
 
-    assert (q.open_interest, q.volume) == (expected, expected)
+    assert (q.open_interest, q.volume) == (None, None)
+
+
+def test_missing_volume_and_open_interest_are_none():
+    q = client(quote={"last_price": 140.55, "depth": QUOTE["depth"]}).quote("X")
+
+    assert (q.open_interest, q.volume) == (None, None)
 
 
 def test_last_trade_time_in_milliseconds_is_also_understood():
@@ -564,11 +572,26 @@ def test_it_logs_in_with_the_key_and_a_one_time_code():
 
     client(sdk).index_price()
 
-    assert [name for name, _ in sdk.requests] == ["get_access_token", "changelog", "get_ltp"]
+    assert [name for name, _ in sdk.requests] == ["get_access_token", "get_ltp"]
     login = sdk.calls[0][1]
     assert login["api_key"] == API_KEY and login["secret"] is None
     assert pyotp.TOTP(TOTP_SECRET).verify(login["totp"], valid_window=1)
-    assert sdk.calls[1][1] == {"token": TOKEN}
+    assert sdk.built == [TOKEN]
+
+
+def test_building_the_default_sdk_sends_nothing_and_leaves_the_console_alone(monkeypatch):
+    sent = []
+    monkeypatch.setattr(requests, "get", lambda *args, **kwargs: sent.append(args))
+    monkeypatch.setattr(sys, "stdout", sys.stdout)  # put back afterwards whatever the SDK does to them
+    monkeypatch.setattr(sys, "stderr", sys.stderr)
+    default = inspect.signature(GrowwData).parameters["sdk"].default
+    before = sys.stdout, sys.stderr
+
+    built = [default(TOKEN) for _ in range(5)]
+
+    assert all(isinstance(api, GrowwAPI) and api.token == TOKEN for api in built)
+    assert sent == []
+    assert sys.stdout is before[0] and sys.stderr is before[1]
 
 
 def test_every_call_fits_the_signature_of_the_installed_sdk():
@@ -583,10 +606,10 @@ def test_every_call_fits_the_signature_of_the_installed_sdk():
         if name == "get_access_token":
             inspect.signature(GrowwAPI.get_access_token).bind(**kwargs)
         else:
-            method = GrowwAPI.__init__ if name == "changelog" else getattr(GrowwAPI, name)
-            inspect.signature(method).bind(None, **kwargs)  # None stands in for self
+            inspect.signature(getattr(GrowwAPI, name)).bind(None, **kwargs)  # None stands in for self
+    inspect.signature(GrowwAPI).bind(sdk.built[0])
     assert {name for name, _ in sdk.calls} == {
-        "get_access_token", "changelog", "get_ltp", "get_historical_candles", "get_option_chain", "get_quote",
+        "get_access_token", "get_ltp", "get_historical_candles", "get_option_chain", "get_quote",
     }
 
 
@@ -679,7 +702,7 @@ def test_any_other_failure_is_a_data_error_without_a_new_login(error):
     assert sdk.count("get_ltp") == 1
 
 
-def test_a_failed_login_is_a_data_error_and_the_next_call_tries_again():
+def test_a_failed_login_is_a_data_error_and_is_tried_again_after_the_gap():
     sdk = FakeSdk()
     sdk.failures["get_access_token"] = [GrowwAPIAuthorisationException()]
     data = client(sdk)
@@ -688,7 +711,95 @@ def test_a_failed_login_is_a_data_error_and_the_next_call_tries_again():
         data.index_price()
     assert sdk.count("get_access_token") == 1 and sdk.count("get_ltp") == 0
 
+    sdk.clock.advance(timedelta(seconds=5))
     assert data.index_price() == 25691.2
+
+
+def _fails(data: GrowwData) -> str:
+    with pytest.raises(DataError) as failed:
+        data.index_price()
+    return str(failed.value)
+
+
+def test_inside_the_gap_the_same_error_comes_back_and_nothing_is_sent():
+    sdk = FakeSdk()
+    sdk.failures["get_access_token"] = [GrowwAPIRateLimitException()]
+    data = client(sdk)
+
+    first = _fails(data)
+    sdk.clock.advance(timedelta(seconds=4.9))
+    for call in (data.index_price, lambda: data.quote("X"), lambda: data.strikes(EXPIRY),
+                 lambda: data.candles_5m(ist(27, 9, 15), ist(27, 9, 20))):
+        with pytest.raises(DataError) as failed:
+            call()
+        assert str(failed.value) == first
+
+    assert [name for name, _ in sdk.requests] == ["get_access_token"]
+
+
+def test_calls_during_an_outage_send_a_bounded_number_of_logins():
+    sdk = FakeSdk()
+    sdk.failures["get_access_token"] = [ConnectionError("down") for _ in range(1000)]
+    data = client(sdk)
+
+    for _ in range(600):  # five minutes, two calls a second
+        _fails(data)
+        sdk.clock.advance(timedelta(seconds=0.5))
+
+    sent_after = [(moment - START).total_seconds() for _, moment in sdk.requests]
+    assert sent_after == [0, 5, 15, 35, 75, 135, 195, 255]  # the gap doubles from 5 s up to 60 s
+    assert sdk.count("get_access_token") == 8
+
+
+def test_a_login_that_works_resets_the_gap():
+    sdk = FakeSdk()
+    sdk.failures["get_access_token"] = [ConnectionError("down"), ConnectionError("down")]
+    data = client(sdk)
+    _fails(data)
+    sdk.clock.advance(timedelta(seconds=5))
+    _fails(data)
+    sdk.clock.advance(timedelta(seconds=10))
+    data.index_price()
+
+    sdk.clock.set(ist(28, 9, 15))
+    sdk.failures["get_access_token"] = [ConnectionError("down")]
+    _fails(data)
+    sdk.clock.advance(timedelta(seconds=5))
+
+    assert data.index_price() == 25691.2
+    assert sdk.count("get_access_token") == 5
+
+
+def test_a_failed_new_login_after_a_refusal_keeps_the_working_session():
+    sdk = FakeSdk()
+    data = client(sdk)
+    data.index_price()
+    sdk.responses["get_quote"] = GrowwAPIException(msg="Access forbidden for this request.", code="403")
+    sdk.failures["get_access_token"] = [ConnectionError("down")]
+
+    with pytest.raises(DataError, match="login"):
+        data.quote("X")
+
+    assert data.index_price() == 25691.2  # straight away, on the session that was already there
+    with pytest.raises(DataError, match="quote X"):
+        data.quote("X")
+    assert sdk.count("get_access_token") == 2
+
+
+def test_a_refused_call_inside_the_login_gap_sends_no_login():
+    sdk = FakeSdk()
+    data = client(sdk)
+    data.index_price()
+    sdk.clock.set(ist(28, 5, 59, 59))
+    sdk.responses["get_quote"] = GrowwAPIAuthenticationException()
+    sdk.failures["get_access_token"] = [ConnectionError("down")]
+    with pytest.raises(DataError, match="login"):
+        data.quote("X")
+    sdk.clock.advance(timedelta(seconds=1))  # 06:00: the old session is over, and the gap still runs
+
+    assert "down" in _fails(data)
+
+    assert sdk.count("get_access_token") == 2 and sdk.count("get_ltp") == 1
 
 
 def test_a_failed_new_login_after_the_reset_does_not_use_the_old_session():
@@ -698,6 +809,8 @@ def test_a_failed_new_login_after_the_reset_does_not_use_the_old_session():
     sdk.clock.set(ist(28, 9, 15))
     sdk.failures["get_access_token"] = [ConnectionError("down")]
 
+    with pytest.raises(DataError, match="login"):
+        data.index_price()
     with pytest.raises(DataError, match="login"):
         data.index_price()
 
@@ -711,7 +824,7 @@ def test_a_login_answer_without_a_token_is_a_data_error(token):
 
     with pytest.raises(DataError, match="login"):
         client(sdk).index_price()
-    assert sdk.count("changelog") == 0
+    assert sdk.built == []
 
 
 def test_a_totp_secret_that_cannot_be_used_is_a_data_error():
@@ -869,7 +982,7 @@ def test_the_throttle_holds_both_limits():
     data = GrowwData(SecretStr(API_KEY), SecretStr(TOTP_SECRET), _CACHE_DIR[0], sdk.clock, SETTINGS, sdk=sdk,
                      sleep=sleeper)
 
-    for _ in range(6):  # with the two requests of the login, 8 requests
+    for _ in range(7):  # with the login request, 8 requests
         data.index_price()
     assert len(sdk.requests) == 8 and sleeper.waits == []
 
@@ -921,7 +1034,7 @@ def test_logins_and_retries_count_against_the_limits():
     with pytest.raises(DataError):
         data.index_price()
 
-    assert [name for name, _ in sdk.requests] == ["get_access_token", "changelog", "get_ltp"] * 2
+    assert [name for name, _ in sdk.requests] == ["get_access_token", "get_ltp"] * 2
     assert _spacing_holds([moment for _, moment in sdk.requests], 3, timedelta(seconds=1))
 
 
@@ -937,7 +1050,7 @@ def test_a_clock_moved_back_does_not_stall_the_throttle():
 
     data = GrowwData(SecretStr(API_KEY), SecretStr(TOTP_SECRET), _CACHE_DIR[0], sdk.clock, SETTINGS, sdk=sdk,
                      sleep=sleep)
-    for _ in range(6):
+    for _ in range(7):
         data.index_price()
     moments[0] -= timedelta(hours=1)
 
