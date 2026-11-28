@@ -688,8 +688,8 @@ def test_a_command_must_be_named():
         assert stopped.value.code == 2
 
 
-def test_files_are_found_from_the_package_not_the_working_directory():
-    assert command.DATA_DIR == BACKEND / "data" / "signals"
+def test_files_are_found_from_the_package_not_the_working_directory(real_paths):
+    assert real_paths["DATA_DIR"] == BACKEND / "data" / "signals"
     assert command.SETTINGS_PATH == BACKEND / "config" / "signals.yaml"
     assert command.HOLIDAYS_PATH == BACKEND / "config" / "market_holidays.yaml"
 

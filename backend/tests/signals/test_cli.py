@@ -347,8 +347,8 @@ def test_the_real_dependencies_take_telegram_only_with_both_settings(
     assert (deps.kill_flag, deps.run_lock) == (data_in_tmp / "kill.flag", data_in_tmp / "run.lock")
 
 
-def test_the_lock_is_found_from_the_package():
-    assert command.LOCK_PATH == BACKEND / "data" / "signals" / "run.lock"
+def test_the_lock_is_found_from_the_package(real_paths):
+    assert real_paths["LOCK_PATH"] == BACKEND / "data" / "signals" / "run.lock"
 
 
 def test_the_help_names_every_command():

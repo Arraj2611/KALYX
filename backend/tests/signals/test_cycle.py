@@ -1196,9 +1196,9 @@ def test_run_refuses_without_the_years_holidays(tmp_path, capsys):
 # --- where things are ---------------------------------------------------------------------------------------------
 
 
-def test_the_database_and_the_kill_flag_are_found_from_the_package():
-    assert command.STORE_PATH == BACKEND / "data" / "signals" / "signals.db"
-    assert command.KILL_FLAG_PATH == BACKEND / "data" / "signals" / "kill.flag"
+def test_the_database_and_the_kill_flag_are_found_from_the_package(real_paths):
+    assert real_paths["STORE_PATH"] == BACKEND / "data" / "signals" / "signals.db"
+    assert real_paths["KILL_FLAG_PATH"] == BACKEND / "data" / "signals" / "kill.flag"
 
 
 def test_importing_the_cycle_and_the_store_does_not_load_the_app_config():
