@@ -2,9 +2,10 @@
 Configuration management for KALYX trading system.
 Uses pydantic-settings for environment variable handling.
 """
+import os
 from typing import Optional
 from pydantic_settings import BaseSettings
-from pydantic import Field
+from pydantic import Field, SecretStr
 
 
 class Settings(BaseSettings):
@@ -52,6 +53,14 @@ class Settings(BaseSettings):
     ENCRYPTION_KEY: Optional[str] = Field(
         default=None,
         description="Key for encrypting stored tokens"
+    )
+    CONTROL_API_KEY: Optional[str] = Field(
+        default=None,
+        description="Key required in the X-API-Key header for every trading and control endpoint"
+    )
+    API_AUTH_DISABLED: bool = Field(
+        default=False,
+        description="Run the API without a key. Local development only: anyone who can reach it can place orders"
     )
     
     # Risk Management
@@ -119,8 +128,13 @@ class Settings(BaseSettings):
     )
     DEFAULT_EXCHANGE: str = Field(default="NFO", description="Default exchange")
     
+    # Groww (read from the same env file; SecretStr keeps them out of reprs and dumps)
+    GROWW_API_KEY: Optional[SecretStr] = Field(default=None, description="Groww TOTP token")
+    GROWW_TOTP_SECRET: Optional[SecretStr] = Field(default=None, description="Groww TOTP secret")
+
     class Config:
-        env_file = ".env"
+        hide_input_in_errors = True  # a rejected setting must never print its value: these are broker keys
+        env_file = os.environ.get("KALYX_ENV_FILE", ".env")  # the tests point this at os.devnull
         env_file_encoding = "utf-8"
         case_sensitive = True
 

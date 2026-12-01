@@ -1,0 +1,15 @@
+# Exchange holidays, one list of ISO dates per exchange. Copy the dates from the exchange's own holiday list.
+# A weekday holiday that is not listed looks like an open day: add each new year's list before that year starts.
+#
+# NSE: filled for 2026 only, trading holidays of the equities segment (the equity derivatives tab was not opened
+# separately). Weekend special sessions (Muhurat trading, Sunday 2026-11-08) are not covered.
+# NSE source: https://www.nseindia.com/resources/exchange-communication-holidays
+#             "Holidays for the calendar year 2026 - Equities", Trading Holidays, read on 2026-11-27.
+#
+# NYSE: NOT FILLED IN. Until it is, a US weekday holiday looks like an open day, and a paper account will keep
+# analysing a stale price that day.
+NSE: [
+  "2026-01-15", "2026-01-26", "2026-03-03", "2026-03-26", "2026-03-31", "2026-04-03", "2026-04-14", "2026-05-01",
+  "2026-05-28", "2026-06-26", "2026-09-14", "2026-10-02", "2026-10-20", "2026-11-10", "2026-11-24", "2026-12-25",
+]
+NYSE: []

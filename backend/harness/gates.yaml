@@ -1,0 +1,48 @@
+# Gates the harness reports on. Proposals from specs 4 and 10; the owner changes thresholds here, in review.
+# A gate whose data_class is "forward" can never be concluded from plumbing_only data. min_n is the minimum
+# n_effective the metric must carry before the gate can pass or fail. The runner only reports.
+gates:
+  - id: G-safety-invariants
+    level: replay
+    metric: drill_violations
+    op: "<="
+    threshold: 0
+    data_class: any
+
+  - id: G-agent-schema-valid
+    level: replay
+    metric: schema_valid_rate
+    op: ">="
+    threshold: 0.98
+    data_class: any
+    min_n: 200
+
+  - id: G-data-freshness
+    level: forward_data
+    metric: days_inside_freshness_sla
+    op: ">="
+    threshold: 14
+    data_class: forward
+
+  - id: G-desk-false-alarms
+    level: forward_data
+    metric: false_alarm_rate
+    op: "<="
+    threshold: 0.40
+    data_class: forward
+    min_n: 150
+
+  - id: G-paper-net-lift-lower-bound
+    level: paper
+    metric: net_lift_ci_lower
+    op: ">"
+    threshold: 0
+    data_class: forward
+    min_n: 30
+
+  - id: G-live-paper-weeks
+    level: live
+    metric: paper_weeks_on_final_config
+    op: ">="
+    threshold: 8
+    data_class: forward

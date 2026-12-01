@@ -1,0 +1,66 @@
+# Replay case for the Phase 1 evidence set and the Phase 3 shadow test (answers decision D8).
+# Chosen 2026-11-05 by research, not by the owner's memory. Figures are from press reports; the
+# "verify" list says what still needs an exchange-grade check before this case is used as a gate.
+id: lok_sabha_results_2024-06-04
+kind: scheduled_event_with_surprise   # the date was known; the outcome was not
+instrument_relevance: index (NIFTY level), so index options, not single stocks
+what_happened:
+  - when: "2024-06-01 evening IST"
+    fact: "Exit polls after the last voting day projected a large NDA win."
+  - when: "2024-06-03 (Monday)"
+    fact: "Indian equities rallied on the exit polls. Prior close of Nifty before the results day was 23,263.90 (derived: 21,884.50 + 1,379.40)."
+  - when: "2024-06-04 morning IST (exact first-headline time not verified)"
+    fact: "Counting trends showed the BJP-led alliance well short of exit-poll and '400 paar' expectations."
+  - when: "2024-06-04 09:43 IST"
+    fact: "Nifty 22,609.65, down 654 points (2.81%); Sensex down 2,007 points (2.62%); all 30 Sensex stocks lower; BSE PSU index down nearly 5%; Adani group shares down up to about 12%."
+  - when: "2024-06-04 intraday low"
+    fact: "Nifty about 21,281, a fall of about 1,982 points from the prior close (about 8.5%), the worst intraday fall since March 2020."
+  - when: "2024-06-04 close"
+    fact: "Nifty 21,884.50, down 1,379.40 points (5.93%), the worst session in four years."
+  - when: "following weeks and months"
+    fact: "Strong rebound; the index later made new record highs."
+why_it_matters_for_kalyx:
+  - "Index-level, large, and the direction was readable from public feeds before and just after the open."
+  - "A long put (buy-only options, D14) would have gained; a long cash position would have lost 5.9% in a day."
+  - "The market had priced one outcome (exit polls); the news that mattered was the gap between counting trends and that outcome."
+  - "A stock-by-stock news watcher sees none of it: the headlines say 'Lok Sabha' and 'exit poll', not 'Nifty'."
+what_the_system_needs_to_catch_it:
+  collector: "MKT_ELECTION entry in market_queries.yaml (added with this case) so election headlines are recorded and labeled with the NIFTY return."
+  later_phases:
+    - "Phase 6 Calendar desk: known dates (results day) put the fleet on alert before the event."
+    - "A live counting-trends source (the Election Commission results site) as a structured sensor; headlines lag it."
+    - "Position manager reflex: cut or flip index risk when a scheduled event's outcome diverges from what was priced."
+option_prices:
+  source: "NSE F&O bhavcopy (fo03JUN2024bhav.csv.zip, fo04JUN2024bhav.csv.zip), NIFTY index options, weekly expiry 06-Jun-2024. End-of-day OHLC only, no intraday."
+  puts_close_3jun_to_close_4jun:
+    - {strike: 23200, close_3jun: 293.80, open_4jun: 250.00, high_4jun: 2096.35, low_4jun: 249.95, close_4jun: 1415.40, close_return_pct: 382, best_return_pct: 614}
+    - {strike: 23000, close_3jun: 209.25, high_4jun: 1897.70, close_4jun: 1270.45, close_return_pct: 507, best_return_pct: 807}
+    - {strike: 23500, close_3jun: 467.00, high_4jun: 2371.40, close_4jun: 1740.20, close_return_pct: 273, best_return_pct: 408}
+  calls_close_3jun_to_close_4jun:
+    - {strike: 23300, close_3jun: 332.80, close_4jun: 55.20, return_pct: -83}
+    - {strike: 23500, close_3jun: 252.20, close_4jun: 46.70, return_pct: -81}
+  reading:
+    - "Holding a long 23200 put from the 3 Jun close would have returned +382% at the 4 Jun close; the same-size long call lost about 82%. Nobody could have known the direction on the evening of 3 Jun, so this is the size of the prize, not an achievable return."
+    - "A realistic entry is after the news: at 09:43 IST the index was 22,609.65, so the 23200 put was worth at least its intrinsic 590. Against the 1,415 close that is at most about +140% and plausibly +80% to +140% depending on the time value paid. This entry range is my estimate, not a quoted price."
+    - "The put's own low (249.95) is below the open: the opening print was cheap for a few minutes. Intraday option ticks are needed to price a real entry (D13)."
+pre_event_positioning:
+  source: "NSE archives: fao_participant_oi_<date>.csv and ind_close_all_<date>.csv for 2024-05-21 to 2024-06-04 (public, end of day)."
+  facts:
+    - "Nifty closed +3.25% on 3 Jun (23,263.90), the day exit polls landed; India VIX fell 14.9% to 20.94 that day (it was 24.60 on 31 May)."
+    - "FII share of index-futures longs (long / long+short): 0.50 on 29 May, 0.13 on 30 May, 0.14 on 31 May, 0.28 on 3 Jun, 0.13 on 4 Jun. Net about -298k to -318k contracts on 30-31 May. Retail ('Client') long share rose from 0.56 to 0.69-0.71."
+    - "FII net index call and put positions flipped from net long to net short between 29 May and 3 Jun (short volatility going into the event)."
+    - "3 Jun close to 4 Jun close, weekly puts: 22000 PE 43.2 -> 406.2 (9.4x, high 984.9); 21500 PE 21.2 -> 183.8 (8.7x, high 593.2). Break-even odds for a bought lottery put at about 9x are roughly 1 in 10."
+  cautions:
+    - "30 May 2024 was the May monthly expiry, so the 30 May jump in FII positioning is partly mechanical. FIIs were also net short futures a week earlier (long share about 0.31-0.32) while the index rose."
+    - "FII index-futures shorts can be hedges for their cash holdings, so direction is not certain from these files alone."
+    - "One event, read in hindsight. Needs an event study over many scheduled events before any of this is a rule."
+  not_checked: "FII/DII cash flows, intraday volume, bulk and block deals, 5-6 Jun prices."
+verify_before_use_as_a_gate:
+  - "Exact timestamps when each headline appeared on each feed (Google News RSS timestamps are publisher-side)."
+  - "Official NSE closing and intraday low (press figures differ by source: 8.5% intraday, 5.93% close)."
+  - "India VIX before and after (reports say only 'well above 20')."
+sources:
+  - https://www.dawn.com/news/1837708/indian-shares-see-worst-session-in-4-years-on-narrower-lead-for-modis-alliance
+  - https://businesstoday.in/markets/market-commentary/story/election-results-2024-sensex-nifty-tank-as-india-catches-up-with-bjp-led-nda-psu-adani-stocks-fall-432045-2024-06-04
+  - https://www.deccanherald.com/elections/india/explained-why-the-opposition-is-alleging-there-has-been-a-stock-market-scam-amid-ls-poll-results-3058948
+  - https://www.freepressjournal.in/amp/business/market-mayhem-indices-end-in-red-sensex-plunges-390585-points-and-nifty-down-by-137940-points-amid-lok-sabha-elections-2024-result
