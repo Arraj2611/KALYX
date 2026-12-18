@@ -195,3 +195,49 @@ def test_the_evidence_counts_pairs_of_every_day_not_only_the_reported_one(tmp_pa
 
     assert "Published signals: 0" in report
     assert "Evidence (settings abc123): 1 of 200 closed pairs" in report
+
+
+@pytest.mark.parametrize("state", ["unscored", "pending", "filled", "missing"])
+def test_the_day_line_says_when_a_scored_signal_has_no_baseline_score(tmp_path, state):
+    rule = won()
+    others = [] if state == "missing" else [twin(rule, state=state, exit_price=None, exit_reason=None)]
+    store = stored(tmp_path, rule, *others)
+
+    report = text(store)
+
+    assert f"Day: rule {WIN:+.2f}, baseline +0.00 - not like for like: 1 with no baseline score" in report
+
+
+@pytest.mark.parametrize("state", ["unscored", "filled"])
+def test_the_day_line_says_what_it_leaves_out(tmp_path, state):
+    rule = won(state=state, exit_price=None, exit_reason=None)
+    store = stored(tmp_path, rule, twin(rule))
+
+    assert "Day: rule +0.00, baseline +0.00 - left out: 1 open or unscored" in text(store)
+
+
+def test_a_day_run_dry_and_by_hand_is_not_added_together(tmp_path):
+    dry, hand = won("20261127-1035-01"), won("20261127-1135-02", dry_run=False)
+    store = stored(tmp_path, dry, twin(dry), hand, twin(hand, dry_run=False))
+
+    report = text(store)
+
+    assert f"Day (dry run): rule {WIN:+.2f}, baseline {LOSS:+.2f}" in report
+    assert f"Day (hand trading): rule {WIN:+.2f}, baseline {LOSS:+.2f}" in report
+    assert "Day: rule" not in report
+
+
+def test_the_evidence_says_how_many_pairs_a_data_gap_left_out(tmp_path):
+    kept = won("20261127-1035-01")
+    lost = won("20261127-1135-02", direction="DOWN", state="unscored", exit_price=None, exit_reason="data_gap")
+    store = stored(tmp_path, kept, twin(kept), lost, twin(lost))
+
+    report = text(store, day=date(2026, 11, 28))
+
+    assert "  Left out for missing data: 1 of 2 (unscored, or no scored baseline) - WARNING above 10%" in report
+
+
+def test_the_evidence_says_nothing_about_gaps_when_there_are_none(tmp_path):
+    rule = won()
+
+    assert "Left out" not in text(stored(tmp_path, rule, twin(rule)))

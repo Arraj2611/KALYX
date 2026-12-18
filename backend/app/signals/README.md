@@ -228,10 +228,14 @@ After `skipped` or `closed`, no new alert about that signal is made.
 - **Net** is after charges (`config/signal_costs.yaml`, from Groww's pricing page; check it against a real contract
   note and change a rate there when Groww does). With no charges file the report says `GROSS` and cannot prove
   anything.
+- **Day** adds up the day's published signals. A day run both dry and by hand has a line for each. The line says so
+  when a signal is left out (open or unscored), or when the baseline total does not cover the same signals.
 - **Evidence** is the mean of (rule - baseline) over published signals that closed, one per day and direction, of the
   current settings version. Below 200 pairs it shows `n of 200` and stays `UNPROVEN`. From 200 it adds a 95% interval,
   resampling whole days, and says `BEATS BASELINE` only when the interval is above zero after charges. A change of
   `signals.yaml` starts the count again. The wording never changes by itself.
+- **Left out for missing data** appears under the evidence when pairs of any day were lost to a data gap or a missing
+  baseline. Above 10% it warns: the gaps need not fall evenly on winners and losers.
 - **Unscored** signals (data gaps) are counted, and above 10% the report warns: too many means the data cannot be
   trusted for this.
 - A signal still open is listed but not scored. Quotes are sampled, so moves between samples are missed.
