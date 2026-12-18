@@ -308,6 +308,10 @@ class SignalStore:
             wanted.append(_SignalRow.kind == kind)
         return self._signals(*wanted)
 
+    def every_signal(self) -> list[Signal]:
+        """Every signal of every kind, mode and day, oldest first."""
+        return self._signals()
+
     def update_signal(
         self, signal_id: str, /, alerts: Sequence[Outgoing] = (), seen: Optional[MarketSeen] = None, **changed
     ) -> None:
