@@ -308,6 +308,9 @@ Raw publisher text is not stored beyond what terms allow (current collector keep
   for the legacy analyst arm and is marked for removal.
 - **Two arms, two accounts.** The legacy analyst path and the thesis path run on separate paper accounts, so
   every gate measures one strategy and the analyst arm is a baseline.
+  **Owner direction 2026-11-27 (D16): the legacy analyst arm (single-path analyst/bull/bear/judge) is to be
+  retired** once the thesis path and its baselines replace it. Not scheduled, design not written; it stays
+  until then.
 - **Thesis-to-position link.** `theses.position_ref` in Postgres. A position manager (plain code in the app
   process) enforces invalidation, time stops and denial exits, and writes `risk_actions`. It does not depend
   on any model or on the in-memory plan the pod keeps today.
@@ -462,7 +465,7 @@ effective April 2026; broker blogs only, confirm with your broker), full audit t
 | Platform | Postgres, Redis, hosting, CI, secrets, backups, deployment |
 | Data | sources, terms, parsers, language support, calendars |
 | Agents | skills, desks, council, prompts |
-| Evaluation | replay harness, labels, dashboards, red-team fixtures |
+| Evaluation | replay harness, labels, dashboards, red-team fixtures, strategy backtester rebuild (D17, awaiting design) |
 | Control room | UI for the desk feed, ledger viewer, coverage map, positions and kill switch (this absorbs old SP6) |
 | Compliance and ops | SEBI/FEMA/terms, runbooks, incident drills |
 
@@ -494,6 +497,10 @@ without changing their order: H0 with Phase 0 and 1 (spine, drills), H1 with Pha
 the first event study), H2 with Phase 2 (LLM eval kit, the runtime A/B scored there), H3 with Phases 3 and 4
 (desk and council replay), H4 with Phases 4 and 5 (paper evidence), H5 with Phases 8 and 9 (chaos, red team,
 owner view). The Phase 2 A/B in 5.7 is scored by this harness, not by either runtime's own tooling.
+
+**Planned workstream: strategy backtester rebuild (owner direction 2026-11-27, D17; design not written).** The
+old strategy backtester needs rebuilding with better, more advanced techniques. It is tied to this track: the
+shared replay spine, no look-ahead, costs and baselines (7.11), and H1 scoring.
 
 ## 8. Cross-cutting
 
@@ -554,6 +561,8 @@ fixtures in CI; a nightly real-model smoke test.
 | D11 | **Instruments for the first version** | **Decided 2026-11-02: NIFTY 50 cash equities plus index options, no futures.** Holding period default: intraday to a few days (confirm) |
 | D14 | Options style | buy-only (long calls and puts, loss limited to the premium) until a long track record exists |
 | D15 | Which indices | NIFTY only first; BANKNIFTY, FINNIFTY, SENSEX later |
+| D16 | Keep the legacy analyst arm (single-path analyst/bull/bear/judge) | **Owner direction 2026-11-27: retire it** once the thesis path and its baselines replace it (6.7). Not scheduled; awaiting a design; no code removed |
+| D17 | The old strategy backtester | **Owner direction 2026-11-27: rebuild it** with better, more advanced techniques, within the harness and evals track (7.12). Awaiting a design |
 | E1 to E6 | Harness and evals decisions: eval data location, hosted tracing, eval budget and model cutoff policy, labeling time, holdout custody, replay-versus-gate rule | see Section 13 of the harness spec; defaults are local-only and forward-data-only |
 | D12 | May full article text be stored for private replay | **Decided 2026-11-05 by the owner: store full text** (filings and publisher articles) for private replay and labeling; conditions in section 13.2 of the harness spec; per-source terms review stays open before any shared or commercial use |
 | D13 | Budget for real-time quotes and a cost model | use the broker's live data API; decide after the Phase 3 shadow results |
