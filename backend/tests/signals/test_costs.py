@@ -43,11 +43,15 @@ def _write(path: Path, change: str) -> str:
         rates["sebi_pct"] = -0.1
     elif change == "text":
         rates["sebi_pct"] = "a little"
+    elif change == "not_finite":
+        rates["sebi_pct"] = ".nan"
+    elif change == "infinite":
+        rates["sebi_pct"] = ".inf"
     path.write_text("".join(f"{name}: {value}\n" for name, value in rates.items()), encoding="utf-8")
     return "surprise_pct" if change == "unknown" else "sebi_pct"
 
 
-@pytest.mark.parametrize("change", ["missing", "unknown", "negative", "text"])
+@pytest.mark.parametrize("change", ["missing", "unknown", "negative", "text", "not_finite", "infinite"])
 def test_a_bad_file_is_refused_naming_the_setting(tmp_path, change):
     named = _write(tmp_path / "costs.yaml", change)
 

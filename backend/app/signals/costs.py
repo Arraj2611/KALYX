@@ -4,6 +4,7 @@ The rates live in ``config/signal_costs.yaml``, apart from ``signals.yaml``, so 
 change the settings version and restart the count of evidence.
 """
 
+import math
 from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Optional
@@ -40,8 +41,8 @@ def load_costs(path: Path) -> Optional[Costs]:
         value = found[name]
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise ValueError(f"costs setting {name} must be a number, not {value!r}")
-        if value < 0:
-            raise ValueError(f"costs setting {name} must not be negative")
+        if not math.isfinite(value) or value < 0:
+            raise ValueError(f"costs setting {name} must be a number that is not negative")
         values[name] = float(value)
     return Costs(**values)
 
