@@ -973,13 +973,16 @@ def test_identical_no_trade_lines_are_printed_once(tmp_path, capsys):
 
     assert dry.run() == 0
 
-    assert capsys.readouterr().out.splitlines() == RESTARTED + [
+    shown = capsys.readouterr().out.splitlines()
+    expected = RESTARTED + [
         "15:23:00  no trade: outside_entry_hours",
         # Why data is missing is shown with the reason, without opening the database.
         "15:26:00  no trade: index_missing, no_quotes  (first error: index price: none given)",
         "15:28:00  no trade: outside_entry_hours",
         "NSE is closed for 2026-11-27: the dry run has ended.",
     ]
+    assert shown[:len(expected)] == expected
+    assert shown[len(expected)].startswith("Signal report 2026-11-27")  # after the close the day's report follows
     assert len(dry.wing.decisions()) == 7  # every cycle recorded, from 15:23 to 15:29
 
 

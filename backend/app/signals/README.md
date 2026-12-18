@@ -87,6 +87,7 @@ TELEGRAM_CHAT_ID=your-chat-id
 | `python -m app.signals run --hand-trading` | The same with alerts to your phone, for real trading by hand. The flag must be typed in full. |
 | `python -m app.signals test-alert` | Sends one test message to your phone. |
 | `python -m app.signals status` | What holds the lock, the kill switch, today's decisions, signals and your reports. Changes nothing. |
+| `python -m app.signals report [DAY]` | The score of a day (`YYYY-MM-DD`, default today in India): decisions, what each signal did against its random baseline, your own trades, and the evidence so far. Printed and saved in `data/signals/reports/`. Reads only. `run` prints it by itself after the close. |
 | `python -m app.signals took SIGNAL_ID PRICE` | "I bought it at this price." |
 | `python -m app.signals skipped SIGNAL_ID` | "I did not trade it." |
 | `python -m app.signals closed SIGNAL_ID PRICE` | "I sold what I took, at this price." |
@@ -220,6 +221,21 @@ After `skipped` or `closed`, no new alert about that signal is made.
 | `watch failed`, `cycle failed`, `alert sending failed` | Something went wrong in that step. If it repeats, treat open positions as unwatched. |
 | `no price step ...` | Your levels use the usual NIFTY option price step of 0.05. |
 
+### Reading the report
+
+- **Decisions** show the first and last time the system decided. A run of a few minutes shows as a few minutes.
+- **Baseline** is a random side chosen with each signal, priced the same way. It answers: does the rule beat a coin?
+- **Net** is after charges (`config/signal_costs.yaml`, from Groww's pricing page; check it against a real contract
+  note and change a rate there when Groww does). With no charges file the report says `GROSS` and cannot prove
+  anything.
+- **Evidence** is the mean of (rule - baseline) over published signals that closed, one per day and direction, of the
+  current settings version. Below 200 pairs it shows `n of 200` and stays `UNPROVEN`. From 200 it adds a 95% interval,
+  resampling whole days, and says `BEATS BASELINE` only when the interval is above zero after charges. A change of
+  `signals.yaml` starts the count again. The wording never changes by itself.
+- **Unscored** signals (data gaps) are counted, and above 10% the report warns: too many means the data cannot be
+  trusted for this.
+- A signal still open is listed but not scored. Quotes are sampled, so moves between samples are missed.
+
 ### Why a signal is blocked
 
 | Reason | Meaning |
@@ -256,6 +272,7 @@ Paths are under `backend`.
 | `data/signals/run.lock` | Present while `run` or `record` works. |
 | `data/signals/` (other files) | The cached instrument list. |
 | `config/signals.yaml` | Settings; each change gives a new settings version on the records. |
+| `config/signal_costs.yaml` | Broker charges for the report. Changing them does not change the settings version. |
 | `config/market_holidays.yaml` | Exchange holidays. |
 
 The `data` folder is not committed to git. Back it up if you want to keep the records, with `run` stopped.

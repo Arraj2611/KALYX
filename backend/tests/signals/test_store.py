@@ -406,3 +406,12 @@ def test_a_dropped_alert_no_longer_waits_and_was_not_sent(tmp_path):
 
     assert at(tmp_path).undelivered_alerts() == []
     assert not store.alert_sent("20261127-1035-01", "system", "signal")
+
+
+def test_every_signal_comes_back_oldest_first_across_days_and_kinds(tmp_path):
+    store = at(tmp_path)
+    later = signal("20261128-1035-01", created_at=NOW + timedelta(days=1))
+    for made in (later, signal("20261127-1035-02", kind="baseline", paired_with="20261127-1035-01"), signal()):
+        store.add_signal(made)
+
+    assert [s.signal_id for s in store.every_signal()] == ["20261127-1035-01", "20261127-1035-02", "20261128-1035-01"]

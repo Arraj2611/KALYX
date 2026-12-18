@@ -10,6 +10,7 @@ dependencies are built.
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 import time
 from contextlib import contextmanager
@@ -23,12 +24,14 @@ from app.alerts.factory import build_alert_service
 from app.alerts.telegram import TelegramAlertService
 from app.markets.calendar import SESSIONS, MarketCalendar, load_holidays
 from app.signals.console import Console, quick_edit_off
+from app.signals.costs import load_costs
 from app.signals.cycle import CycleDeps, Decision, kill_is_on, run_cycle
 from app.signals.groww_data import GrowwData
 from app.signals.lock import DRY_RUN_RUN, HAND_TRADING_RUN, RECORD, LockHeld, lock_holder, run_lock
 from app.signals.models import Clock, DataError, MarketData
 from app.signals.notify import DRY_RUN, Notifier, india_time, msg_kill_on, signal_text
 from app.signals.owner import Refused, after_report, position_reminders, record_report, status_lines
+from app.signals.report import report_lines, save_report
 from app.signals.settings import SignalSettings, load_settings
 from app.signals.snapshot import Snapshot, save_snapshot, take_snapshot, usable_contracts
 from app.signals.store import SignalStore
@@ -39,6 +42,7 @@ from harness.store import EventStore, make_session_factory
 _BACKEND = Path(__file__).resolve().parents[2]
 SETTINGS_PATH = _BACKEND / "config" / "signals.yaml"
 HOLIDAYS_PATH = _BACKEND / "config" / "market_holidays.yaml"
+COSTS_PATH = _BACKEND / "config" / "signal_costs.yaml"  # broker charges, apart from the settings: see costs.py
 DATA_DIR = _BACKEND / "data" / "signals"  # git-ignored: the instrument cache and the databases
 STORE_PATH = DATA_DIR / "signals.db"  # decisions and signals
 KILL_FLAG_PATH = DATA_DIR / "kill.flag"  # while it is there, every new signal is blocked
@@ -284,6 +288,8 @@ def _run_alone(deps: Deps, hand_trading: bool) -> int:
             between=watch_until,
         )
         watch(watcher.tick)  # after the close what is still open is closed as unscored
+        if code == 0:
+            _report_at_close(deps)
         return code
     finally:
         for line in watcher.close(_FLUSH_SECONDS):
@@ -291,6 +297,17 @@ def _run_alone(deps: Deps, hand_trading: bool) -> int:
         if hand_trading:
             _remind_of_positions(deps)
             _say("Nothing is watching now. If you hold a position, check your stop order at the broker.")
+
+
+def _report_at_close(deps: Deps) -> None:
+    """The day's score report, once the market has closed and the watcher has settled what was open. It is only a
+    report: whatever goes wrong is said in one line and ``run`` still ends with code 0."""
+    try:
+        day = deps.clock().astimezone(_IST).date()
+        if deps.store.decisions(day):
+            _print_and_save_report(deps, day)
+    except Exception as error:  # a costs-file error names its setting; any other, only its type
+        _say(f"report failed: {error if isinstance(error, ValueError) else type(error).__name__}")
 
 
 def _hand_trading_position_open(deps: Deps) -> bool:
@@ -492,6 +509,36 @@ def report(deps: Deps, action: str, signal_id: str, price: Optional[str]) -> int
     return 0
 
 
+def _print_and_save_report(deps: Deps, day: date) -> Path:
+    lines = report_lines(deps.store, day, load_costs(COSTS_PATH), deps.settings.version)
+    path = save_report(DATA_DIR / "reports", day, lines)  # DATA_DIR is read here so that tests may repoint it
+    for line in lines:
+        _say(line)
+    _say(f"Report saved: {path}")
+    return path
+
+
+def score_report(deps: Deps, day_text: Optional[str]) -> int:
+    """Print and save the score report of a day (default: today in India). It reads only, so it may be used while a
+    ``run`` works. Named apart from ``report``, which records what the owner did."""
+    if day_text is None:
+        day = deps.clock().astimezone(_IST).date()
+    else:
+        try:
+            if re.fullmatch(r"\d{4}-\d{2}-\d{2}", day_text) is None:
+                raise ValueError
+            day = date.fromisoformat(day_text)
+        except ValueError:
+            _say("Refused: DAY must be YYYY-MM-DD")
+            return 2
+    try:
+        _print_and_save_report(deps, day)
+    except ValueError as error:  # a costs file that cannot be used: its text names the setting, never a value
+        _say(f"Refused: {error}")
+        return 2
+    return 0
+
+
 # --- the command line ---------------------------------------------------------------------------------------------
 
 _Command = Callable[[Deps, argparse.Namespace], int]
@@ -510,6 +557,8 @@ _COMMANDS: dict[str, tuple[_Command, str, tuple[str, ...]]] = {  # name: what ru
                 "report that you did not trade a signal", ("id",)),
     "closed": (lambda deps, given: report(deps, "closed", given.id, given.price),
                "report that you sold what you took, and at what price", ("id", "price")),
+    "report": (lambda deps, given: score_report(deps, given.day),
+               "the day's score: what the signals did, and whether the rule beats its random baseline", ()),
     "stop": (lambda deps, given: stop(deps), "turn the kill switch on: no new signal is published", ()),
     "resume": (lambda deps, given: resume(deps), "turn the kill switch off", ()),
 }
@@ -524,6 +573,8 @@ def main(argv: Optional[Sequence[str]] = None, *, deps_factory: Callable[[], Dep
         command = commands.add_parser(name, help=text, description=text, allow_abbrev=False)
         for argument in takes:
             command.add_argument(argument, metavar=argument.upper())
+        if name == "report":
+            command.add_argument("day", nargs="?", metavar="DAY", help="YYYY-MM-DD, default today in India")
         if name == "run":
             command.add_argument("--hand-trading", action="store_true",
                                  help="send alerts to your phone so that you can trade them by hand, with real money")

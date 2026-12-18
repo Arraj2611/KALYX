@@ -1077,3 +1077,129 @@ def test_a_dry_run_leaves_real_signals_and_their_waiting_alerts_alone(tmp_path, 
     assert cli.do("run") == 130
 
     assert cli.wing.store.signal(ID) == made and ID not in capsys.readouterr().out
+
+
+# --- the score report ---------------------------------------------------------------------------------------------
+
+
+def a_decision(cli: Cli, when=None) -> None:
+    cli.wing.store.add_decision(when or ist(9, 36, 30), "no_trade", "no_breakout", None, cli.wing.settings.version, None)
+
+
+def saved_report(day: str = "2026-11-27") -> Path:
+    return command.DATA_DIR / "reports" / f"{day}.txt"
+
+
+@pytest.fixture
+def broken_costs(tmp_path, monkeypatch):
+    path = tmp_path / "signal_costs.yaml"
+    path.write_text("brokerage_per_order: 20\n", encoding="utf-8")  # the six other rates are missing
+    monkeypatch.setattr(command, "COSTS_PATH", path)
+    return path
+
+
+def test_report_prints_the_day_and_saves_it(tmp_path, capsys):
+    cli = Cli(tmp_path)
+    a_decision(cli)
+
+    assert cli.do("report", "2026-11-27") == 0
+
+    out = capsys.readouterr().out
+    assert "Signal report 2026-11-27 (NET after charges)" in out and "Decisions: 1" in out
+    assert saved_report().read_text(encoding="utf-8").splitlines()[0] == "Signal report 2026-11-27 (NET after charges)"
+    assert str(saved_report()) in out
+
+
+def test_report_without_a_day_is_todays_india_day(tmp_path, capsys):
+    cli = Cli(tmp_path, ist(10, 0))
+
+    assert cli.do("report") == 0
+
+    assert "Signal report 2026-11-27" in capsys.readouterr().out and saved_report().exists()
+
+
+@pytest.mark.parametrize("given", ["2026-13-99", "20261127", "yesterday", "2026-1-5", "2026-11-27 "])
+def test_report_refuses_a_day_that_is_not_a_date(tmp_path, capsys, given):
+    cli = Cli(tmp_path)
+
+    assert cli.do("report", given) == 2
+
+    assert capsys.readouterr().out.splitlines() == ["Refused: DAY must be YYYY-MM-DD"]
+    assert not (command.DATA_DIR / "reports").exists()
+
+
+def test_report_with_a_broken_costs_file_refuses_in_one_line_naming_the_setting(tmp_path, capsys, broken_costs):
+    cli = Cli(tmp_path)
+
+    assert cli.do("report", "2026-11-27") == 2
+
+    lines = capsys.readouterr().out.splitlines()
+    assert len(lines) == 1 and lines[0].startswith("Refused:") and "stt_sell_pct" in lines[0]
+    assert not (command.DATA_DIR / "reports").exists()
+
+
+def test_report_without_a_costs_file_is_gross(tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(command, "COSTS_PATH", tmp_path / "absent.yaml")
+    cli = Cli(tmp_path)
+
+    assert cli.do("report", "2026-11-27") == 0
+
+    assert "(GROSS, charges not set)" in capsys.readouterr().out
+
+
+def test_report_of_an_empty_store_is_short_and_not_an_error(tmp_path, capsys):
+    cli = Cli(tmp_path)
+
+    assert cli.do("report", "2026-11-27") == 0
+
+    assert "Decisions: 0" in capsys.readouterr().out
+
+
+def test_report_takes_no_lock_and_leaves_a_held_one_alone(tmp_path):
+    cli = Cli(tmp_path)
+    cli.lock.write_text("4321 run --hand-trading")
+
+    assert cli.do("report", "2026-11-27") == 0
+    assert cli.lock.read_text() == "4321 run --hand-trading"
+
+
+def test_report_cannot_be_abbreviated_into_another_command(tmp_path):
+    with pytest.raises(SystemExit):
+        Cli(tmp_path).do("rep")
+
+
+def test_a_run_to_the_close_prints_and_saves_the_report(tmp_path, capsys):
+    cli = Cli(tmp_path, ist(15, 29), quiet)
+
+    assert cli.do("run") == 0
+
+    out = capsys.readouterr().out
+    assert "Signal report 2026-11-27" in out and "Quotes are sampled" in out
+    assert saved_report().exists()
+
+
+def test_a_run_that_is_interrupted_makes_no_report(tmp_path):
+    cli = Cli(tmp_path, ist(15, 29), quiet)
+    cli.sleep = interrupt
+
+    assert cli.do("run") == 130
+
+    assert not saved_report().exists()
+
+
+def test_a_run_whose_report_fails_still_ends_with_code_0(tmp_path, capsys, broken_costs):
+    cli = Cli(tmp_path, ist(15, 29), quiet)
+
+    assert cli.do("run") == 0
+
+    out = capsys.readouterr().out
+    assert "report failed:" in out and "stt_sell_pct" in out
+    assert not saved_report().exists() and not cli.lock.exists()
+
+
+def test_a_run_on_a_holiday_saves_no_report(tmp_path):
+    cli = Cli(tmp_path, ist(10, 0, 0, 24), quiet)  # 24 November 2026 is a holiday in the fake calendar
+
+    assert cli.do("run") == 0
+
+    assert cli.wing.decisions() == [] and not (command.DATA_DIR / "reports").exists()
