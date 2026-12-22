@@ -43,6 +43,33 @@ moves a market is analysed. The fleet therefore has to:
 | R8 | A desk earns its compute: measured lift or a closed coverage gap, otherwise it sleeps or is retired. | Existing "efficiency first" rule. |
 | R9 | The agent runtime sits behind our own interface, versions are pinned, and a plain-code fallback exists. | Deep Agents is young (0.7.x). |
 | R10 | Humans keep control: kill switch, approval gate for the first live trades, and agent memory/skill changes are proposed by the system and approved by a person until trust is earned. | Self-modifying live behaviour is the largest unmeasured risk. |
+| R11 | Institutional quality is the floor, not the goal. Every wing meets the base level in Section 2.1 before it counts as done. | Owner's direction, 2026-12-22: output, code and execution must stand comparison with large banks, quant firms, hedge funds and newsrooms. No average work. |
+
+### 2.1 Base level (the minimum every wing delivers)
+
+The comparison is with how those firms work, not with their headcount. Each line can be failed, and a
+wing that fails one is not done. Numbers are proposals until measured on our own runs.
+
+| Area | Benchmark | Minimum here |
+|---|---|---|
+| Signals and research | Quant firm | Beats a stated baseline out of sample, after charges and slippage. Shown as `UNPROVEN` until the sample size set in advance is reached. No look-ahead: every input is stamped with the time it was knowable. |
+| Execution | Trading desk | Every order or signal records intended price, achieved price and delay. Slippage is reported daily. A stop never depends on a model. |
+| Risk | Bank risk function | Limits are code, independent of whoever proposes the trade, and tested by drills that break things on purpose. |
+| News | Newsroom | Source, time and link on every claim. An official source or two independent ones before it can support a trade. Corrections reach every open position tied to the story. |
+| Agent messages | Audited workflow | Schema-validated, with an ID, a time and a sender. A consumer handles each message once, resumes after a restart, and never silently rereads or loses one. |
+| Agent context | Analyst's brief | Each agent gets only what its decision needs, and everything its decision needs. Tokens in, tokens out, latency and prompt version are logged for every call. A missing prompt file stops the agent; it never runs on a fallback. |
+| Learning | Post-trade review | A lesson written after a trade is proven, by a test, to reach the next relevant decision. |
+| Compute | Efficient use of one machine | Code before model, small model before large. Each wing has a latency and token budget, and the model must fit in GPU memory or the reason is recorded. |
+| Code | Reviewed production code | Failing test first, whole suite green, a review by someone other than the author, and one end-to-end test on the shipped configuration, not only on test fixtures. |
+| Reporting | Investor-grade | Says what was not measured, what failed and how large the sample is, as plainly as what worked. |
+
+**What this does not change.** It never loosens R1, R5, R7 or R8: a better-looking system still earns
+each step, and a desk that adds nothing is still removed.
+
+**Limits.** Hardware is the owner's stated bottleneck, and it is a real one: one 8 GB laptop GPU. It is
+not the only one. Large firms also have licensed low-latency data, direct exchange access, years of clean
+history and capital. We do not claim parity there. We compete where size does not help: one small
+position, no committee, every decision logged and scored.
 
 ## 3. Where we are (verified 2026-11-02)
 
