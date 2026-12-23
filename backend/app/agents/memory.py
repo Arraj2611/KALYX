@@ -103,6 +103,8 @@ class MemoryAgent(BaseAgent):
         Filters by account_name (always), symbol (if provided), and
         strategy_id (if provided). Returns only rows where was_correct is
         not NULL — i.e. decisions that have been evaluated in hindsight.
+        A decision with a stored reflection also carries its lesson as
+        ``learning``.
 
         Returns an empty list on any error so the eval cycle is never blocked.
         """
@@ -124,6 +126,8 @@ class MemoryAgent(BaseAgent):
                 .all()
             )
 
+            lessons = self._lessons_for([row.id for row in rows])
+
             return [
                 {
                     "symbol": row.symbol,
@@ -134,6 +138,7 @@ class MemoryAgent(BaseAgent):
                     "was_correct": row.was_correct,
                     "outcome_actual": row.outcome_actual,
                     "timestamp": str(row.timestamp),
+                    **({"learning": lessons[row.id]} if row.id in lessons else {}),
                 }
                 for row in rows
             ]
@@ -141,6 +146,23 @@ class MemoryAgent(BaseAgent):
         except Exception as exc:  # noqa: BLE001
             logger.warning("MemoryAgent.recall failed: %s", exc)
             return []
+
+    def _lessons_for(self, decision_ids: list[int]) -> dict[int, str]:
+        """Map decision id to the lesson that store_outcome saved for it, where there is one."""
+        if not decision_ids:
+            return {}
+        reflection_for = DecisionLog.market_state["reflection_for"].as_integer()
+        rows = (
+            self._db.query(reflection_for, DecisionLog.reasoning)
+            .filter(
+                DecisionLog.account_name == self.account_name,
+                DecisionLog.signal == "REFLECTION",
+                reflection_for.in_(decision_ids),
+            )
+            .order_by(DecisionLog.id)
+            .all()
+        )
+        return {decision_id: lesson for decision_id, lesson in rows if lesson}
 
     async def store_outcome(
         self,

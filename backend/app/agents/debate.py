@@ -4,9 +4,9 @@ DebateAgent uses named models per side (LLM Council pattern) so each
 advocate genuinely runs a distinct Ollama model if registered. Falls
 back to the standard quick-tier when the named model is not registered.
 
-JudgeAgent shuffles and anonymises the two arguments (random A/B order)
-before asking the deep-tier LLM to adjudicate. Anonymisation prevents
-the judge from being biased by knowing which side is which.
+JudgeAgent gives the two arguments the labels A and B at random before asking
+the deep-tier LLM to adjudicate, so neither label nor position favours a side.
+The argument text itself can still show which side wrote it.
 """
 
 from __future__ import annotations
@@ -145,7 +145,7 @@ class DebateAgent(BaseAgent):
                 exc,
             )
             return {
-                "argument": f"No valid argument produced by {self.side} advocate.",
+                "argument": "No valid argument was produced.",
                 "conviction": 0.0,
             }
 
@@ -158,13 +158,13 @@ class DebateAgent(BaseAgent):
 class JudgeAgent(BaseAgent):
     """Adjudicates anonymised bull/bear arguments.
 
-    Shuffles the two arguments into random A/B order before building the
-    prompt so the LLM cannot be influenced by knowing which side is which.
-    Uses the deep tier for thorough analysis.
+    Assigns the labels A and B at random before building the prompt, so the
+    LLM cannot favour a side by its label or position. Uses the deep tier.
 
     Returns an :class:`~app.agents.base.AgentOutput` with
     ``action="JUDGE"`` and ``data`` containing at minimum ``"proceed"`` and
-    ``"adjusted_confidence"`` keys.
+    ``"adjusted_confidence"`` keys. ``"stronger_side"`` turns the judge's A/B
+    answer back into ``"bullish"`` or ``"bearish"`` (``None`` if it is neither).
     """
 
     def __init__(
@@ -215,9 +215,10 @@ class JudgeAgent(BaseAgent):
         bull = context.debate_result.get("bullish", {})
         bear = context.debate_result.get("bearish", {})
 
-        prompt = self._anonymize_and_build_prompt(bull, bear, context)
+        prompt, sides = self._anonymize_and_build_prompt(bull, bear, context)
         raw = await self.think(prompt, tier="deep")
         data = self._parse(raw)
+        data["stronger_side"] = sides.get(str(data.get("stronger_argument")))
 
         return self._timed_output(
             start,
@@ -238,17 +239,17 @@ class JudgeAgent(BaseAgent):
         bull: dict,
         bear: dict,
         context: AgentContext,
-    ) -> str:
-        """Shuffle and label arguments as A/B, then build the judge prompt.
+    ) -> tuple[str, dict[str, str]]:
+        """Label the arguments A and B and build the judge prompt.
 
-        When ``config.debate.anonymize`` is True (default) the order is
-        randomised so the judge cannot infer which is bullish/bearish from
-        position alone.
+        When ``config.debate.anonymize`` is True (default) the sides are
+        shuffled before they are labelled, so neither label nor position tells
+        the judge which is bullish. Returns the prompt and the label-to-side map.
         """
-        bull_text = bull.get("argument", str(bull))
-        bear_text = bear.get("argument", str(bear))
-
-        args = [("A", bull_text), ("B", bear_text)]
+        args = [
+            ("bullish", bull.get("argument", str(bull))),
+            ("bearish", bear.get("argument", str(bear))),
+        ]
 
         if context.config.get("debate", {}).get("anonymize", True):
             random.shuffle(args)
@@ -256,14 +257,16 @@ class JudgeAgent(BaseAgent):
         signal = context.signals.get("signal", "?")
         confidence = context.signals.get("confidence", "?")
 
-        return (
+        prompt = (
             f"## Symbol: {context.symbol}\n"
-            f"## Original Signal: {signal} (confidence: {confidence})\n\n"
-            f"## Argument {args[0][0]}:\n{args[0][1]}\n\n"
-            f"## Argument {args[1][0]}:\n{args[1][1]}\n\n"
+            f"## Original Signal: {signal} (confidence: {confidence})\n"
+            f"## Market State:\n{json.dumps(context.market_state, indent=2)}\n\n"
+            f"## Argument A:\n{args[0][1]}\n\n"
+            f"## Argument B:\n{args[1][1]}\n\n"
             "Evaluate both arguments and decide.\n"
             "Respond ONLY with the JSON format specified in your system prompt."
         )
+        return prompt, {"A": args[0][0], "B": args[1][0]}
 
     # ------------------------------------------------------------------
     # Response parsing

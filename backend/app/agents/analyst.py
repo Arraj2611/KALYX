@@ -7,7 +7,7 @@ import re
 import time
 from typing import Any
 
-from app.agents.base import AgentContext, AgentOutput, BaseAgent
+from app.agents.base import AgentContext, AgentOutput, BaseAgent, format_recalled
 
 logger = logging.getLogger(__name__)
 
@@ -80,10 +80,7 @@ class AnalystAgent(BaseAgent):
         sections.append("## Market State\n" + json.dumps(context.market_state, indent=2))
 
         if context.memory_recall:
-            learnings = "\n".join(
-                f"- {item.get('learning', json.dumps(item))}"
-                for item in context.memory_recall
-            )
+            learnings = "\n".join(format_recalled(item) for item in context.memory_recall)
             sections.append(f"## Past Learnings\n{learnings}")
         else:
             sections.append("## Past Learnings\nNone available.")

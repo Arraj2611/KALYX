@@ -9,6 +9,8 @@ receives shared state via AgentContext, then returns an AgentOutput.
 from __future__ import annotations
 
 import abc
+import json
+import logging
 import time
 from datetime import datetime
 from dataclasses import dataclass, field
@@ -16,6 +18,14 @@ from pathlib import Path
 from typing import Any, Optional
 
 from app.brokers.base import MarginInfo, Position
+
+logger = logging.getLogger(__name__)
+
+
+def format_recalled(item: dict) -> str:
+    """One prompt line for a recalled trade: its lesson, when there is one, then the trade and its result."""
+    trade = json.dumps({key: value for key, value in item.items() if key != "learning"})
+    return f"- Lesson: {item['learning']} {trade}" if item.get("learning") else f"- {trade}"
 
 
 # ---------------------------------------------------------------------------
@@ -151,6 +161,11 @@ class BaseAgent(abc.ABC):
             return default_path.read_text(encoding="utf-8")
 
         # 3. Inline fallback
+        if self.llm_tier != "none":  # code-only agents have no prompt file
+            logger.error(
+                "[%s] No prompt file for agent %s in %s: running on a generic prompt",
+                self.account_name, self.name, base.resolve(),
+            )
         return (
             f"You are the {self.name} agent with role: {self.role}. "
             "No prompt file was found — operate with caution."
