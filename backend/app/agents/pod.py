@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -41,6 +42,8 @@ from app.decisions.logger import DecisionLogger
 
 logger = logging.getLogger(__name__)
 
+_BACKEND_ROOT = Path(__file__).resolve().parents[2]
+
 
 class AgentPod:
     """Per-account container running the full agent eval pipeline.
@@ -53,7 +56,9 @@ class AgentPod:
                          config["agents"]["llm"]      — LLM routing config
                          config["agents"]["guardian"] — risk limits
                          config["agents"]["debate"]   — debate settings
-                         config["agents"]["prompts_dir"]
+                         config["agents"]["prompts_dir"] — folder holding
+                           defaults/ and optional <account_name>/ overrides;
+                           a relative path starts at the backend folder
     db               : SQLAlchemy session for DecisionLogger and MemoryAgent.
     alert_service    : Optional alert service (e.g. Telegram).
     stream_publisher : Optional AgentStreamPublisher for Redis Streams.
@@ -101,7 +106,7 @@ class AgentPod:
 
         agent_cfg = config.get("agents", {})
         llm_cfg = agent_cfg.get("llm", {})
-        prompts_dir = agent_cfg.get("prompts_dir", "prompts/defaults")
+        prompts_dir = str(_BACKEND_ROOT / agent_cfg.get("prompts_dir", "prompts"))  # an absolute path wins
 
         # Build LLM router (an injected one, such as a cassette router, replaces the real one)
         self.llm_router = llm_router if llm_router is not None else LLMRouter(llm_cfg)

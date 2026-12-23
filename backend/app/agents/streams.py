@@ -92,11 +92,16 @@ class AgentStreamSubscriber:
     Wildcard subscriptions (``subscribe_all_signals``) are stored but NOT
     polled via xread — they are reserved for pattern-based fanout that the
     SP5 Orchestrator will wire up separately.
+
+    Each stream's read position is kept in memory, so a message is delivered
+    once per subscriber. A new subscriber, including one after a restart,
+    starts at the oldest message still in the stream.
     """
 
     def __init__(self, redis_client) -> None:
         self._redis = redis_client
         self._callbacks: dict[str, Callable] = {}
+        self._last_ids: dict[str, str] = {}  # stream name -> id of the last message delivered
 
     # ------------------------------------------------------------------
     # Subscription management
@@ -132,10 +137,12 @@ class AgentStreamSubscriber:
         Returns:
             List of parsed message dicts from all active streams. Each dict
             is the deserialized ``"data"`` field written by the publisher.
-            Returns ``[]`` on error to keep the poll loop alive.
+            Returns ``[]`` on a Redis error to keep the poll loop alive. A
+            callback that raises is logged with the message id and skipped: it
+            neither blocks later messages nor gets the same message again.
         """
         concrete = {
-            name: "0"
+            name: self._last_ids.get(name, "0")
             for name in self._callbacks
             if "*" not in name
         }
@@ -147,13 +154,20 @@ class AgentStreamSubscriber:
             messages: list[dict] = []
             for stream_name, stream_messages in (raw_result or []):
                 callback = self._callbacks.get(stream_name)
-                for _msg_id, fields in stream_messages:
+                for msg_id, fields in stream_messages:
+                    self._last_ids[stream_name] = msg_id
                     try:
                         parsed = json.loads(fields.get("data", "{}"))
                     except json.JSONDecodeError:
                         parsed = dict(fields)
                     if callback is not None:
-                        await callback(parsed) if callable(callback) else None
+                        try:
+                            await callback(parsed)
+                        except Exception as exc:  # noqa: BLE001
+                            logger.error(
+                                "Callback failed for message %s on %s: %s",
+                                msg_id, stream_name, exc, exc_info=True,
+                            )
                     messages.append(parsed)
             return messages
         except Exception as exc:

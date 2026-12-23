@@ -14,7 +14,7 @@ import re
 import time
 from typing import Any, Optional
 
-from app.agents.base import AgentContext, AgentOutput, BaseAgent
+from app.agents.base import AgentContext, AgentOutput, BaseAgent, format_recalled
 from app.decisions.models import DecisionAction
 
 logger = logging.getLogger(__name__)
@@ -215,10 +215,7 @@ class StrategistAgent(BaseAgent):
         )
 
         if memory_context:
-            learnings = "\n".join(
-                f"- {item.get('learning', json.dumps(item))}"
-                for item in memory_context
-            )
+            learnings = "\n".join(format_recalled(item) for item in memory_context)
             sections.append(f"## Past Learnings\n{learnings}")
         else:
             sections.append("## Past Learnings\nNone available.")

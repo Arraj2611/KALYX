@@ -46,7 +46,7 @@ accounts:
         quick_model: llama3
         deep_model: llama3
         ollama_base_url: http://localhost:11434
-      prompts_dir: prompts/defaults/
+      prompts_dir: prompts  # holds defaults/ and optional <account_name>/ overrides
       intelligence:
         enabled: true
         cache_ttl_seconds: 60
