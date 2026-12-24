@@ -56,22 +56,44 @@ def pairs(signals: Sequence[Signal], costs: Optional[Costs], settings_version: s
     """The rule's published signal of each India day and direction, the earliest if a dry run and a hand-trading
     run both made one, against the baseline made with it. It is that earliest signal or none: another that closed
     does not stand in for one that did not, so the pairs do not lean on which signal happened to finish."""
-    published = sorted(
-        (s for s in signals if s.kind == "published" and s.settings_version == settings_version),
-        key=lambda s: (s.created_at, s.signal_id),
-    )
-    baselines = {s.paired_with: s for s in signals if s.kind == "baseline"}
-    chosen: dict[tuple[date, str], Signal] = {}
-    for signal in published:
-        chosen.setdefault((signal.created_at.astimezone(_IST).date(), signal.direction), signal)
+    baselines = _baselines(signals)
     found = []
-    for (day, _direction), signal in chosen.items():
+    for (day, _direction), signal in _chosen(signals, settings_version).items():
         rule = outcome(signal, costs) if signal.state == "exited" else None
         twin = baselines.get(signal.signal_id)
         against = None if twin is None else outcome(twin, costs)
         if rule is not None and against is not None:
             found.append(Pair(signal.signal_id, day, rule, against))
     return sorted(found, key=lambda p: (p.day, p.signal_id))
+
+
+def left_out(signals: Sequence[Signal], settings_version: str) -> int:
+    """The pairs lost to missing data: the rule's signal went unscored, or it closed and its baseline is missing or
+    went unscored. Unfilled and still open signals are not counted. Gaps need not fall evenly on winners and losers,
+    so the reader is told how many there are."""
+    baselines = _baselines(signals)
+    lost = 0
+    for signal in _chosen(signals, settings_version).values():
+        twin = baselines.get(signal.signal_id)
+        if signal.state == "unscored" or (signal.state == "exited" and (twin is None or twin.state == "unscored")):
+            lost += 1
+    return lost
+
+
+def _baselines(signals: Sequence[Signal]) -> dict[str, Signal]:
+    return {s.paired_with: s for s in signals if s.kind == "baseline"}
+
+
+def _chosen(signals: Sequence[Signal], settings_version: str) -> dict[tuple[date, str], Signal]:
+    """The earliest published signal of each India day and direction, of this settings version."""
+    published = sorted(
+        (s for s in signals if s.kind == "published" and s.settings_version == settings_version),
+        key=lambda s: (s.created_at, s.signal_id),
+    )
+    chosen: dict[tuple[date, str], Signal] = {}
+    for signal in published:
+        chosen.setdefault((signal.created_at.astimezone(_IST).date(), signal.direction), signal)
+    return chosen
 
 
 def interval(found: Sequence[Pair], *, resamples: int = 10_000, seed: int = 20261216) -> tuple[float, float]:

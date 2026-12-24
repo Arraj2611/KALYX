@@ -5,7 +5,7 @@ from datetime import date, datetime, timedelta, timezone
 import pytest
 
 from app.signals.costs import Costs
-from app.signals.scoring import NEEDED, Pair, evidence, interval, net_rupees, outcome, pairs
+from app.signals.scoring import NEEDED, Pair, evidence, interval, left_out, net_rupees, outcome, pairs
 from tests.signals.test_costs import RATES
 from tests.signals.test_store import signal
 
@@ -186,3 +186,23 @@ def test_an_interval_that_reaches_zero_is_unproven():
     found = evidence(_pairs(*[(1, 1000.0), (1, -1000.0)] * (NEEDED // 2)), RATES)
 
     assert found.low < 0 < found.high and found.verdict == "UNPROVEN"
+
+
+@pytest.mark.parametrize("rule_state, baseline_state, lost", [
+    ("unscored", "exited", 1), ("exited", "unscored", 1), ("exited", None, 1),
+    ("exited", "exited", 0), ("exited", "expired", 0), ("expired", "exited", 0),
+    ("filled", "exited", 0), ("exited", "filled", 0),
+])
+def test_left_out_counts_only_pairs_lost_to_missing_data(rule_state, baseline_state, lost):
+    rule = made("20261127-1000-01", state=rule_state)
+    others = [] if baseline_state is None else [baseline_of(rule, state=baseline_state)]
+
+    assert left_out([rule, *others], VERSION) == lost
+
+
+def test_left_out_counts_one_signal_per_day_and_direction_of_this_version():
+    first = made("20261127-1000-01", state="unscored")
+    later = made("20261127-1100-02", hour=11, state="unscored")
+    old = made("20261126-1000-01", day=26, state="unscored", settings_version="other")
+
+    assert left_out([first, later, old], VERSION) == 1

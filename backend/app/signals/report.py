@@ -11,7 +11,7 @@ from typing import Optional, Sequence
 from zoneinfo import ZoneInfo
 
 from app.signals.costs import Costs
-from app.signals.scoring import NEEDED, evidence, net_rupees, outcome, pairs
+from app.signals.scoring import NEEDED, evidence, left_out, net_rupees, outcome, pairs
 from app.signals.store import Signal, SignalStore
 
 _IST = ZoneInfo("Asia/Kolkata")
@@ -30,7 +30,7 @@ def report_lines(store: SignalStore, day: date, costs: Optional[Costs], settings
     lines += _decisions(store, day)
     lines.append(f"Published signals: {len(published)}")
     lines += [_signal_line(s, twins.get(s.signal_id), costs) for s in published]
-    lines.append(_day_line(published, twins, costs))
+    lines += _day_lines(published, twins, costs)
     lines.append(f"Blocked signals (not traded, what would have happened): {len(blocked)}")
     lines += [f"  {s.signal_id}  {s.side} {s.symbol}  {_result(s, costs)}" for s in blocked]
     lines += _owner(store, published, costs)
@@ -91,17 +91,42 @@ def _signal_line(signal: Signal, twin: Optional[Signal], costs: Optional[Costs])
     return f"{line}  | baseline {'none' if against is None else _money(against)}"
 
 
-def _day_line(published: Sequence[Signal], twins: dict, costs: Optional[Costs]) -> str:
+def _day_lines(published: Sequence[Signal], twins: dict, costs: Optional[Costs]) -> list[str]:
+    """The day's totals. A dry run and a hand-trading run of one day follow the same market, so their money is not
+    added together."""
+    modes = sorted({s.dry_run for s in published}, reverse=True)
+    if len(modes) < 2:
+        return [_day_line("Day", published, twins, costs)]
+    return [
+        _day_line(f"Day ({'dry run' if dry else 'hand trading'})", [s for s in published if s.dry_run == dry],
+                  twins, costs)
+        for dry in modes
+    ]
+
+
+def _day_line(label: str, published: Sequence[Signal], twins: dict, costs: Optional[Costs]) -> str:
+    """The rule's total is all it made; the baseline's covers those of them that have a score. Whatever makes the
+    two differ, or is missing from both, is said on the line."""
     rule = baseline = 0.0
+    unscored = unmatched = 0
     for signal in published:
         scored = outcome(signal, costs)
-        if scored is not None:
-            rule += scored
+        if scored is None:
+            unscored += 1
+            continue
+        rule += scored
         twin = twins.get(signal.signal_id)
         against = None if twin is None else outcome(twin, costs)
-        if scored is not None and against is not None:
+        if against is None:
+            unmatched += 1
+        else:
             baseline += against
-    return f"Day: rule {_money(rule)}, baseline {_money(baseline)}"
+    line = f"{label}: rule {_money(rule)}, baseline {_money(baseline)}"
+    if unmatched:
+        line += f" - not like for like: {unmatched} with no baseline score"
+    if unscored:
+        line += f" - left out: {unscored} open or unscored"
+    return line
 
 
 def _owner(store: SignalStore, published: Sequence[Signal], costs: Optional[Costs]) -> list[str]:
@@ -127,7 +152,8 @@ def _unscored(published: Sequence[Signal]) -> str:
 
 
 def _evidence(store: SignalStore, costs: Optional[Costs], settings_version: str) -> list[str]:
-    found = evidence(pairs(store.every_signal(), costs, settings_version), costs)
+    signals = store.every_signal()
+    found = evidence(pairs(signals, costs, settings_version), costs)
     head = f"Evidence (settings {settings_version}): "
     if found.count < NEEDED:
         head += f"{found.count} of {NEEDED} closed pairs"
@@ -138,4 +164,9 @@ def _evidence(store: SignalStore, costs: Optional[Costs], settings_version: str)
     lines = [f"{head}: {found.verdict}"]
     if found.low is not None and found.high is not None:
         lines.append(f"  95% interval {_money(found.low)} to {_money(found.high)}")
+    lost = left_out(signals, settings_version)
+    if lost:
+        total = found.count + lost
+        line = f"  Left out for missing data: {lost} of {total} (unscored, or no scored baseline)"
+        lines.append(f"{line} - WARNING above 10%" if lost / total > _UNSCORED_WARNING else line)
     return lines
